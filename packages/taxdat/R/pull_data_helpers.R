@@ -1229,12 +1229,26 @@ read_taxonomy_locationperiods_sql <- function(username, password, location_perio
                                       discard_incomplete_observation_collections,
                                       unified_dataset_behaviour, host,
                                       row_filter, label,
-                                      include_geojson = FALSE) {
+                                      include_geojson = FALSE,
+                                      dbname = "CholeraTaxonomy_production") {
 
   # ---- Argument checks (before any connection) ------------------------------
   # Same contract as read_taxonomy_data_sql: every argument error has class
   # "taxdat_arg_error" and is raised before any connection attempt.
   # A missing argument in the calling wrapper is still seen as missing here.
+
+  # Database selection: only the two known taxonomy databases are accepted
+  # (same contract as read_taxonomy_data_sql), so that a typo cannot silently
+  # point the pull at an unintended database.
+  allowed_dbnames <- c("CholeraTaxonomy_production", "CholeraTaxonomy_staging")
+  if (!.is_single_string(dbname) || !(dbname %in% allowed_dbnames)) {
+    .taxdat_arg_error("dbname must be one of: ",
+                      paste0("'", allowed_dbnames, "'", collapse = ", "), ".")
+  }
+  # Tell the user which database is queried: "production" or "staging"
+  message("-- Pulling data from the taxonomy '", sub("^CholeraTaxonomy_", "", dbname),
+          "' database (", dbname, ") with SQL")
+
 
   # Credentials: single non-missing strings, username non-empty
   if (missing(username) || missing(password) ||
@@ -1300,7 +1314,7 @@ read_taxonomy_locationperiods_sql <- function(username, password, location_perio
   # ---- Connection, always closed (also on error) ----------------------------
   conn_args <- list(
     RPostgres::Postgres(),
-    dbname = "CholeraTaxonomy_production",
+    dbname = dbname,
     user   = username,
     port   = Sys.getenv("CHOLERA_POSTGRES_PORT", "5432")
   )
@@ -1477,6 +1491,9 @@ read_taxonomy_locationperiods_sql <- function(username, password, location_perio
 #' @param host database host
 #' @param include_geojson if TRUE, attach the location-period geometry and
 #'   return an sf object (default FALSE)
+#' @param dbname name of the taxonomy database to query. Either
+#'   "CholeraTaxonomy_production" (default) or "CholeraTaxonomy_staging", as in
+#'   \code{read_taxonomy_data_sql}. A message tells which one is queried.
 #' @param aggregate if TRUE (default), the age and sex pulls are aggregated
 #'   with \code{marginalize_strata} (age table: summed over sex; sex table:
 #'   summed over age). If FALSE, raw observations are returned. Ignored by
@@ -1535,7 +1552,8 @@ read_taxonomy_age_sql <- function(username, password, locations = NULL,
                                   na_counts = c("as_zero", "strict"),
                                   drop_exact_duplicates = FALSE,
                                   drop_superseded_strata = TRUE,
-                                  metadata = FALSE) {
+                                  metadata = FALSE,
+                                  dbname = "CholeraTaxonomy_production") {
   # Validate aggregation arguments before any connection is opened
   na_counts <- match.arg(na_counts)
   .check_aggregation_args(aggregate, drop_exact_duplicates, drop_superseded_strata,
@@ -1548,7 +1566,8 @@ read_taxonomy_age_sql <- function(username, password, locations = NULL,
     discard_incomplete_observation_collections, unified_dataset_behaviour, host,
     row_filter = "s.age_l IS NOT NULL OR s.age_r IS NOT NULL OR s.age IS NOT NULL",
     label      = "age",
-    include_geojson = include_geojson
+    include_geojson = include_geojson,
+    dbname = dbname
   )
   if (!aggregate) return(df)
 
@@ -1572,7 +1591,8 @@ read_taxonomy_sex_sql <- function(username, password, locations = NULL,
                                   na_counts = c("as_zero", "strict"),
                                   drop_exact_duplicates = FALSE,
                                   drop_superseded_strata = TRUE,
-                                  metadata = FALSE) {
+                                  metadata = FALSE,
+                                  dbname = "CholeraTaxonomy_production") {
   # Validate aggregation arguments before any connection is opened
   na_counts <- match.arg(na_counts)
   .check_aggregation_args(aggregate, drop_exact_duplicates, drop_superseded_strata,
@@ -1585,7 +1605,8 @@ read_taxonomy_sex_sql <- function(username, password, locations = NULL,
     discard_incomplete_observation_collections, unified_dataset_behaviour, host,
     row_filter = "s.sex_raw IS NOT NULL",
     label      = "sex",
-    include_geojson = include_geojson
+    include_geojson = include_geojson,
+    dbname = dbname
   )
   if (!aggregate) return(df)
 
@@ -1936,7 +1957,8 @@ read_taxonomy_age_sex_sql <- function(username, password, locations = NULL,
                                       discard_incomplete_observation_collections = TRUE,
                                       unified_dataset_behaviour = "drop",
                                       host = "db.cholera-taxonomy.middle-distance.com",
-                                      include_geojson = FALSE) {
+                                      include_geojson = FALSE,
+                                      dbname = "CholeraTaxonomy_production") {
   .read_taxonomy_strata_sql(
     username, password, locations, time_left, time_right, uids,
     discard_incomplete_observation_collections, unified_dataset_behaviour, host,
@@ -1944,6 +1966,7 @@ read_taxonomy_age_sex_sql <- function(username, password, locations = NULL,
     row_filter = paste("(s.age_l IS NOT NULL OR s.age_r IS NOT NULL OR s.age IS NOT NULL)",
                        "AND s.sex_raw IS NOT NULL"),
     label      = "age and sex",
-    include_geojson = include_geojson
+    include_geojson = include_geojson,
+    dbname = dbname
   )
 }
