@@ -12,8 +12,8 @@
 #    A2. marginalize_strata() on small SYNTHETIC data frames: every value is
 #        invented (fictional location, ids 1, 2, 3...), no real observation.
 #    A2b. Superseded strata (drop_superseded_strata) and the flags raised when
-#        a full row differs from the sum of its strata, on a synthetic
-#        collection.
+#        a full row and the sum of its strata disagree (strata above, below,
+#        or full row without count), on a synthetic collection.
 #    A3. The age and sex wrappers with the database engine replaced by a mock
 #        replaying that synthetic collection: defaults, aggregate = FALSE,
 #        routing and wiring to marginalize_strata().
@@ -281,7 +281,9 @@ test_that("drop_exact_duplicates keeps one copy of flagged duplicates", {
   df <- .make_strata_df(age = c("5", "5"), sex = c(1L, 1L),
                         suspected_cases = c(5L, 5L), n_identical_obs = c(2L, 2L),
                         potential_duplicate = c(TRUE, TRUE))
-  expect_identical(.marg(df, over = "sex")$suspected_cases, 10L)
+  # Summed copies are kept (visible) but announced by a warning
+  expect_warning(summed <- .marg(df, over = "sex"), "potential duplicates")
+  expect_identical(summed$suspected_cases, 10L)
   kept <- .marg(df, over = "sex", drop_exact_duplicates = TRUE, metadata = TRUE)
   expect_identical(kept$suspected_cases, 5L)
   expect_identical(kept$n_duplicates_dropped, 1L)
@@ -462,11 +464,13 @@ test_that("strata below their full row: flagged, not 'exceed', total kept", {
   w <- capture_warnings(out <- .marg(.rows_of_pull(oc, "age"), over = "sex",
                                      drop_superseded_strata = TRUE, metadata = TRUE))
   expect_length(w, 1)
-  expect_match(w, "differs from the sum of its discarded strata")
+  expect_match(w, "OC 1: 1 group\\(s\\) where the strata sum is BELOW the full row")
   expect_identical(.band(out, ">5"), 80L)          # the full row is kept, nothing corrected
   expect_identical(out$superseded_mismatch[!is.na(out$age_l)], TRUE)
   expect_identical(out$superseded_mismatch[!is.na(out$age_r)], FALSE)
+  expect_identical(out$superseded_below[!is.na(out$age_l)], TRUE)
   expect_false(any(out$superseded_exceed))
+  expect_false(any(out$superseded_full_missing))
 })
 
 test_that("strata above their full row: flagged 'exceed', OC named in the warning", {
@@ -474,7 +478,8 @@ test_that("strata above their full row: flagged 'exceed', OC named in the warnin
   w <- capture_warnings(out <- .marg(.rows_of_pull(oc, "age"), over = "sex",
                                      drop_superseded_strata = TRUE, metadata = TRUE))
   expect_length(w, 1)
-  expect_match(w, "OC 1: 1 group\\(s\\), 1 with strata above the full row")
+  expect_match(w, "OC 1: 1 group\\(s\\) where the strata sum is ABOVE the full row")
+  expect_false(any(out$superseded_below))
   expect_identical(out$superseded_exceed[!is.na(out$age_l)], TRUE)
   expect_identical(out$superseded_exceed[!is.na(out$age_r)], FALSE)
   expect_identical(.band(out, ">5"), 80L)          # still kept
@@ -498,6 +503,19 @@ test_that("a full row of unknown sex next to ONE sex stratum above it is flagged
   expect_true(out$superseded_exceed)
 })
 
+test_that("a full row without count next to counted strata: flagged 'full_missing', not 'exceed'", {
+  oc <- .oc_x(); oc$suspected_cases[5] <- NA_integer_   # >5 total without count
+  w <- capture_warnings(out <- .marg(.rows_of_pull(oc, "age"), over = "sex",
+                                     drop_superseded_strata = TRUE, metadata = TRUE))
+  expect_length(w, 1)
+  expect_match(w, "OC 1: 1 group\\(s\\) where the full row has no count but its strata do")
+  expect_true(is.na(.band(out, ">5")))             # the full row is kept (NA), nothing corrected
+  expect_identical(out$superseded_full_missing[!is.na(out$age_l)], TRUE)
+  expect_identical(out$superseded_mismatch[!is.na(out$age_l)], TRUE)
+  expect_false(any(out$superseded_exceed))
+  expect_false(any(out$superseded_below))
+})
+
 test_that("a consistent collection raises no flag", {
   out <- .marg(.rows_of_pull(.oc_x(), "age"), over = "sex",
                drop_superseded_strata = TRUE, metadata = TRUE)
@@ -509,10 +527,13 @@ test_that("exact duplicate of a total: drop_exact_duplicates keeps one copy", {
   oc <- .oc_x(); oc <- rbind(oc, oc[4, ]); oc$id[10] <- "10"
   oc$potential_duplicate[c(4, 10)] <- TRUE; oc$n_identical_obs[c(4, 10)] <- 2L
   age <- .rows_of_pull(oc, "age")
-  # Not dropped: the doubled total is visible (30) and flagged, never hidden
+  # Not dropped: the doubled total is visible (30) and flagged, never hidden:
+  # one warning for the summed copies, one for the total above its strata
   w <- capture_warnings(out <- .marg(age, over = "sex", drop_superseded_strata = TRUE))
   expect_identical(.band(out, "<5"), 30L)
-  expect_length(w, 1)
+  expect_length(w, 2)
+  expect_true(any(grepl("potential duplicates", w)))
+  expect_true(any(grepl("strata sum is BELOW the full row", w)))
   # Dropped: back to 15, consistent with its strata, no warning
   w <- capture_warnings(out <- .marg(age, over = "sex", drop_superseded_strata = TRUE,
                                      drop_exact_duplicates = TRUE))
@@ -523,7 +544,8 @@ test_that("exact duplicate of a total: drop_exact_duplicates keeps one copy", {
 test_that("superseded columns are part of the metadata output", {
   out <- .marg(.rows_of_pull(.oc_x(), "age"), over = "sex",
                drop_superseded_strata = TRUE, metadata = TRUE)
-  expect_true(all(c("n_superseded_dropped", "superseded_mismatch", "superseded_exceed")
+  expect_true(all(c("n_superseded_dropped", "superseded_mismatch", "superseded_exceed",
+                    "superseded_below", "superseded_full_missing")
                   %in% names(out)))
   expect_identical(sum(out$n_superseded_dropped), 4L)
 })
