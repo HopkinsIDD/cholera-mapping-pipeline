@@ -8,12 +8,15 @@
 #        and fail at connection time with another class. Same contract as
 #        read_taxonomy_data_sql.
 #    A1b. Aggregation arguments of the age and sex wrappers (aggregate,
-#        na_counts, drop_exact_duplicates, drop_superseded_strata, metadata).
+#        na_counts, drop_exact_duplicates, superseded_strata, metadata).
 #    A2. marginalize_strata() on small SYNTHETIC data frames: every value is
 #        invented (fictional location, ids 1, 2, 3...), no real observation.
-#    A2b. Superseded strata (drop_superseded_strata) and the flags raised when
-#        a full row and the sum of its strata disagree (strata above, below,
-#        or full row without count), on a synthetic collection.
+#    A2b. Superseded strata (superseded_strata = "reference", "sum") and the
+#        flags raised when a full row and the sum of its strata disagree
+#        (strata above, below, or full row without count), on a synthetic
+#        collection.
+#    A2c. The "max" and "min" rules: per count column, the larger / smaller of
+#        the full row and the sum of its strata is kept.
 #    A3. The age and sex wrappers with the database engine replaced by a mock
 #        replaying that synthetic collection: defaults, aggregate = FALSE,
 #        routing and wiring to marginalize_strata().
@@ -153,28 +156,39 @@ for (nm in names(.agg_wrappers)) {
   fn <- .agg_wrappers[[nm]]
 
   test_that(paste0(nm, ": aggregation flags are validated"), {
-    for (arg in c("aggregate", "drop_exact_duplicates", "drop_superseded_strata", "metadata")) {
+    for (arg in c("aggregate", "drop_exact_duplicates", "metadata")) {
       for (bad in list("TRUE", NA, c(TRUE, FALSE), 1)) {
         args <- stats::setNames(list(bad), arg)
         expect_error(suppressWarnings(do.call(.call_fake, c(list(fn), args))),
                      regexp = arg, class = "taxdat_arg_error")
       }
     }
+    # superseded_strata: one of the four rules, checked before any connection
+    for (bad in list("bad", NA_character_, c("max", "min"), 1, TRUE)) {
+      expect_error(suppressWarnings(.call_fake(fn, superseded_strata = bad)),
+                   regexp = "superseded_strata", class = "taxdat_arg_error")
+    }
+    for (rule in c("reference", "max", "min", "sum")) {
+      expect_passes_validation(fn, superseded_strata = rule)
+    }
+    # drop_superseded_strata no longer exists
+    expect_error(suppressWarnings(.call_fake(fn, drop_superseded_strata = TRUE)), "unused argument")
     # na_counts goes through match.arg(), also before any connection
     expect_error(suppressWarnings(.call_fake(fn, na_counts = "bad")), "should be one of")
     expect_passes_validation(fn, na_counts = "strict")
     expect_passes_validation(fn, aggregate = FALSE)
-    expect_passes_validation(fn, drop_superseded_strata = FALSE, metadata = TRUE)
+    expect_passes_validation(fn, superseded_strata = "sum", metadata = TRUE)
   })
 
   test_that(paste0(nm, ": aggregation options are ignored, visibly, when aggregate = FALSE"), {
     msg <- "ignored when aggregate = FALSE"
     expect_true(any(grepl(msg, .warnings_of(fn, aggregate = FALSE, drop_exact_duplicates = TRUE))))
     expect_true(any(grepl(msg, .warnings_of(fn, aggregate = FALSE, metadata = TRUE))))
-    # drop_superseded_strata defaults to TRUE: only warn when the caller sets it
-    expect_true(any(grepl(msg, .warnings_of(fn, aggregate = FALSE, drop_superseded_strata = TRUE))))
+    # superseded_strata has a default: only warn when the caller sets it
+    for (rule in c("reference", "max", "min", "sum")) {
+      expect_true(any(grepl(msg, .warnings_of(fn, aggregate = FALSE, superseded_strata = rule))))
+    }
     expect_length(.warnings_of(fn, aggregate = FALSE), 0)
-    expect_length(.warnings_of(fn, aggregate = FALSE, drop_superseded_strata = FALSE), 0)
     expect_length(.warnings_of(fn), 0)               # aggregate = TRUE defaults
   })
 }
@@ -257,11 +271,16 @@ test_that("missing kept variable: never merged; missing summed variable: merged"
   # No age at all: each row stays alone in the age table
   df  <- .make_strata_df(age = c(NA, NA), sex = c(1L, 1L))
   expect_identical(nrow(.marg(df, over = "sex")), 2L)
-  # Unknown sex still counts in its age
+  # Unknown sex still counts in its age (merge rule, without pairing)
   df  <- .make_strata_df(age = c("5", "5"), sex = c(1L, NA))
-  out <- .marg(df, over = "sex")
+  out <- .marg(df, over = "sex", superseded_strata = "sum")
   expect_identical(nrow(out), 1L)
   expect_identical(out$suspected_cases, 2L)
+  # With the default rule ("reference"), the row without sex is the full row of
+  # the sex-stratified row of the same age: the full row is kept
+  out <- .marg(df, over = "sex")
+  expect_identical(nrow(out), 1L)
+  expect_identical(out$suspected_cases, 1L)
 })
 
 test_that("na_counts: 'as_zero' vs 'strict'", {
@@ -382,17 +401,27 @@ test_that("the synthetic collection X has the expected pulls", {
   expect_false("1" %in% c(.rows_of_pull(oc, "age")$id, .rows_of_pull(oc, "sex")$id))
 })
 
-test_that("drop_superseded_strata is OFF by default in marginalize_strata (double counting)", {
+test_that("superseded_strata defaults to 'reference' in marginalize_strata, as in the pulls", {
   oc <- .oc_x()
   a  <- .marg(.rows_of_pull(oc, "age"), over = "sex")
   s  <- .marg(.rows_of_pull(oc, "sex"), over = "age")
+  expect_identical(c(.band(a, "<5"), .band(a, ">5")), c(15L, 80L))
+  expect_identical(c(.sex_val(s, 1L), .sex_val(s, 0L)), c(60L, 35L))
+  expect_identical(a, .marg(.rows_of_pull(oc, "age"), over = "sex", superseded_strata = "reference"))
+  expect_error(.marg(.rows_of_pull(oc, "age"), over = "sex", superseded_strata = "bad"))
+})
+
+test_that("superseded_strata = 'sum' adds the full row and its strata (double counting)", {
+  oc <- .oc_x()
+  a  <- .marg(.rows_of_pull(oc, "age"), over = "sex", superseded_strata = "sum")
+  s  <- .marg(.rows_of_pull(oc, "sex"), over = "age", superseded_strata = "sum")
   expect_identical(c(.band(a, "<5"), .band(a, ">5")), c(30L, 160L))   # total + strata
   expect_identical(c(.sex_val(s, 1L), .sex_val(s, 0L)), c(120L, 70L))
 })
 
 test_that("a full row supersedes its strata: age table (summed over sex)", {
   w <- capture_warnings(out <- .marg(.rows_of_pull(.oc_x(), "age"), over = "sex",
-                                     drop_superseded_strata = TRUE))
+                                     superseded_strata = "reference"))
   expect_length(w, 0)
   expect_identical(nrow(out), 2L)
   expect_identical(.band(out, "<5"), 15L)
@@ -402,7 +431,7 @@ test_that("a full row supersedes its strata: age table (summed over sex)", {
 
 test_that("a full row supersedes its strata: sex table (summed over age)", {
   w <- capture_warnings(out <- .marg(.rows_of_pull(.oc_x(), "sex"), over = "age",
-                                     drop_superseded_strata = TRUE))
+                                     superseded_strata = "reference"))
   expect_length(w, 0)
   expect_identical(nrow(out), 2L)
   expect_identical(.sex_val(out, 1L), 60L)
@@ -427,7 +456,7 @@ test_that("strata are superseded only by a row equal on every other field", {
     oc <- .oc_x()
     oc[6:9, field] <- changes[[field]]
     age <- .rows_of_pull(oc, "age")
-    on  <- .marg(age, over = "sex", drop_superseded_strata = TRUE)
+    on  <- .marg(age, over = "sex", superseded_strata = "reference")
     off <- .marg(age, over = "sex")
     expect_identical(nrow(on), 4L, info = field)
     expect_identical(sum(on$suspected_cases), 190L, info = field)  # 95 * 2: nothing discarded
@@ -435,14 +464,14 @@ test_that("strata are superseded only by a row equal on every other field", {
   }
   # Different age: the >5 total does not supersede strata of another age
   oc <- .oc_x(); oc$age_l[c(8, 9)] <- "10"
-  on <- .marg(.rows_of_pull(oc, "age"), over = "sex", drop_superseded_strata = TRUE)
+  on <- .marg(.rows_of_pull(oc, "age"), over = "sex", superseded_strata = "reference")
   expect_identical(nrow(on), 3L)
   expect_identical(sum(on$suspected_cases), 15L + 80L + 80L)
 })
 
 test_that("phantom is not part of the rule key and leaves no parasite group", {
   oc <- .oc_x(); oc$phantom[6:9] <- TRUE           # strata phantom, totals not
-  out <- .marg(.rows_of_pull(oc, "age"), over = "sex", drop_superseded_strata = TRUE)
+  out <- .marg(.rows_of_pull(oc, "age"), over = "sex", superseded_strata = "reference")
   expect_identical(nrow(out), 2L)
   expect_false(anyNA(out$suspected_cases))
   expect_identical(c(.band(out, "<5"), .band(out, ">5")), c(15L, 80L))
@@ -453,7 +482,7 @@ test_that("an unrecognised sex is never matched in the sex table", {
               .make_strata_df(suspected_cases = c(7L, 3L), age_r = c(NA, "5"),
                               sex_raw = c("X", "X"), id = c("10", "11")))
   w <- capture_warnings(out <- .marg(.rows_of_pull(oc, "sex"), over = "age",
-                                     drop_superseded_strata = TRUE))
+                                     superseded_strata = "reference"))
   expect_length(w, 0)
   expect_identical(nrow(out), 4L)                  # F, M, and the two X rows kept apart
   expect_identical(sort(out$suspected_cases[is.na(out$sex)]), c(3L, 7L))
@@ -462,7 +491,7 @@ test_that("an unrecognised sex is never matched in the sex table", {
 test_that("strata below their full row: flagged, not 'exceed', total kept", {
   oc <- .oc_x(); oc$suspected_cases[8] <- 40L      # >5 strata sum 70 < 80
   w <- capture_warnings(out <- .marg(.rows_of_pull(oc, "age"), over = "sex",
-                                     drop_superseded_strata = TRUE, metadata = TRUE))
+                                     superseded_strata = "reference", metadata = TRUE))
   expect_length(w, 1)
   expect_match(w, "OC 1: 1 group\\(s\\) where the strata sum is BELOW the full row")
   expect_identical(.band(out, ">5"), 80L)          # the full row is kept, nothing corrected
@@ -476,7 +505,7 @@ test_that("strata below their full row: flagged, not 'exceed', total kept", {
 test_that("strata above their full row: flagged 'exceed', OC named in the warning", {
   oc <- .oc_x(); oc$suspected_cases[8] <- 60L      # >5 strata sum 90 > 80
   w <- capture_warnings(out <- .marg(.rows_of_pull(oc, "age"), over = "sex",
-                                     drop_superseded_strata = TRUE, metadata = TRUE))
+                                     superseded_strata = "reference", metadata = TRUE))
   expect_length(w, 1)
   expect_match(w, "OC 1: 1 group\\(s\\) where the strata sum is ABOVE the full row")
   expect_false(any(out$superseded_below))
@@ -485,7 +514,7 @@ test_that("strata above their full row: flagged 'exceed', OC named in the warnin
   expect_identical(.band(out, ">5"), 80L)          # still kept
   # sex table: male 10 + 60 > 60
   w <- capture_warnings(sx <- .marg(.rows_of_pull(oc, "sex"), over = "age",
-                                    drop_superseded_strata = TRUE, metadata = TRUE))
+                                    superseded_strata = "reference", metadata = TRUE))
   expect_length(w, 1)
   expect_identical(sx$superseded_exceed[sx$sex == 1L], TRUE)
   expect_identical(sx$superseded_exceed[sx$sex == 0L], FALSE)
@@ -494,7 +523,7 @@ test_that("strata above their full row: flagged 'exceed', OC named in the warnin
 test_that("a full row of unknown sex next to ONE sex stratum above it is flagged", {
   df <- .make_strata_df(age_l = c("45", "45"), sex = c(NA, 0L),
                         suspected_cases = c(18L, 30L))
-  w <- capture_warnings(out <- .marg(df, over = "sex", drop_superseded_strata = TRUE,
+  w <- capture_warnings(out <- .marg(df, over = "sex", superseded_strata = "reference",
                                      metadata = TRUE))
   expect_length(w, 1)
   expect_identical(nrow(out), 1L)
@@ -506,7 +535,7 @@ test_that("a full row of unknown sex next to ONE sex stratum above it is flagged
 test_that("a full row without count next to counted strata: flagged 'full_missing', not 'exceed'", {
   oc <- .oc_x(); oc$suspected_cases[5] <- NA_integer_   # >5 total without count
   w <- capture_warnings(out <- .marg(.rows_of_pull(oc, "age"), over = "sex",
-                                     drop_superseded_strata = TRUE, metadata = TRUE))
+                                     superseded_strata = "reference", metadata = TRUE))
   expect_length(w, 1)
   expect_match(w, "OC 1: 1 group\\(s\\) where the full row has no count but its strata do")
   expect_true(is.na(.band(out, ">5")))             # the full row is kept (NA), nothing corrected
@@ -518,7 +547,7 @@ test_that("a full row without count next to counted strata: flagged 'full_missin
 
 test_that("a consistent collection raises no flag", {
   out <- .marg(.rows_of_pull(.oc_x(), "age"), over = "sex",
-               drop_superseded_strata = TRUE, metadata = TRUE)
+               superseded_strata = "reference", metadata = TRUE)
   expect_false(any(out$superseded_mismatch))
   expect_false(any(out$superseded_exceed))
 })
@@ -529,13 +558,13 @@ test_that("exact duplicate of a total: drop_exact_duplicates keeps one copy", {
   age <- .rows_of_pull(oc, "age")
   # Not dropped: the doubled total is visible (30) and flagged, never hidden:
   # one warning for the summed copies, one for the total above its strata
-  w <- capture_warnings(out <- .marg(age, over = "sex", drop_superseded_strata = TRUE))
+  w <- capture_warnings(out <- .marg(age, over = "sex", superseded_strata = "reference"))
   expect_identical(.band(out, "<5"), 30L)
   expect_length(w, 2)
   expect_true(any(grepl("potential duplicates", w)))
   expect_true(any(grepl("strata sum is BELOW the full row", w)))
   # Dropped: back to 15, consistent with its strata, no warning
-  w <- capture_warnings(out <- .marg(age, over = "sex", drop_superseded_strata = TRUE,
+  w <- capture_warnings(out <- .marg(age, over = "sex", superseded_strata = "reference",
                                      drop_exact_duplicates = TRUE))
   expect_identical(.band(out, "<5"), 15L)
   expect_length(w, 0)
@@ -543,27 +572,192 @@ test_that("exact duplicate of a total: drop_exact_duplicates keeps one copy", {
 
 test_that("superseded columns are part of the metadata output", {
   out <- .marg(.rows_of_pull(.oc_x(), "age"), over = "sex",
-               drop_superseded_strata = TRUE, metadata = TRUE)
+               superseded_strata = "reference", metadata = TRUE)
   expect_true(all(c("n_superseded_dropped", "superseded_mismatch", "superseded_exceed",
                     "superseded_below", "superseded_full_missing")
                   %in% names(out)))
   expect_identical(sum(out$n_superseded_dropped), 4L)
 })
 
-test_that("drop_superseded_strata is ignored, with a warning, for over = 'none'", {
-  w <- capture_warnings(.marg(.rows_of_pull(.oc_x(), "both"), over = "none",
-                              drop_superseded_strata = TRUE))
-  expect_true(any(grepl("not defined for over = 'none'", w)))
+test_that("superseded_strata is ignored for over = 'none', with a warning only when set", {
+  both <- .rows_of_pull(.oc_x(), "both")
+  for (rule in c("reference", "max", "min")) {
+    w <- capture_warnings(.marg(both, over = "none", superseded_strata = rule))
+    expect_true(any(grepl("not defined for over = 'none'", w)))
+  }
+  expect_length(capture_warnings(.marg(both, over = "none")), 0)          # default: silent
+  expect_length(capture_warnings(.marg(both, over = "none", superseded_strata = "sum")), 0)
 })
 
 test_that("sf input with the superseded rule: geometry is re-attached", {
   age  <- .rows_of_pull(.oc_x(), "age")
   geoms <- sf::st_sfc(lapply(seq_len(nrow(age)), function(i) sf::st_point(c(0, 0))), crs = 4326)
-  out  <- .marg(sf::st_sf(age, geojson = geoms), over = "sex", drop_superseded_strata = TRUE)
+  out  <- .marg(sf::st_sf(age, geojson = geoms), over = "sex", superseded_strata = "reference")
   expect_s3_class(out, "sf")
   expect_identical(attr(out, "sf_column"), "geojson")
   expect_identical(nrow(out), 2L)
   expect_identical(sort(out$suspected_cases), c(15L, 80L))
+})
+
+# ============================================================================
+# A2c. The "max" and "min" rules, on the synthetic collection "X" (no database)
+# ============================================================================
+# Per pair (full row + its strata) and per count column, "max" keeps the larger
+# and "min" the smaller of the full row and the strata sum; ties keep the full
+# row's value (no numeric effect); a missing side is replaced by the other one.
+
+# Any count column of the "<5" / ">5" row of an age table
+.band_of <- function(out, which = c("<5", ">5"), col = "suspected_cases") {
+  which <- match.arg(which)
+  out[[col]][if (which == "<5") !is.na(out$age_r) else !is.na(out$age_l)]
+}
+.rules <- c("reference", "max", "min", "sum")
+
+test_that("max and min: a consistent collection gives the same table as 'reference'", {
+  for (pull in c("age", "sex")) {
+    rows <- .rows_of_pull(.oc_x(), pull)
+    over <- if (pull == "age") "sex" else "age"
+    ref  <- .marg(rows, over = over, superseded_strata = "reference")
+    for (rule in c("max", "min")) {
+      expect_length(capture_warnings(out <- .marg(rows, over = over, superseded_strata = rule)), 0)
+      expect_identical(out, ref)
+    }
+  }
+  # ties keep the full row: nothing is reported as taken from the strata
+  out <- .marg(.rows_of_pull(.oc_x(), "age"), over = "sex", superseded_strata = "max", metadata = TRUE)
+  expect_true(all(is.na(out$superseded_resolution)))
+})
+
+test_that("strata sum BELOW the full row: max keeps the full row, min the strata", {
+  oc <- .oc_x(); oc$suspected_cases[8] <- 40L      # >5 strata sum 70 < 80
+  age <- .rows_of_pull(oc, "age")
+  res <- lapply(stats::setNames(.rules, .rules), function(r)
+    suppressWarnings(.marg(age, over = "sex", superseded_strata = r, metadata = TRUE)))
+  expect_identical(vapply(res, .band_of, integer(1), which = ">5"),
+                   c(reference = 80L, max = 80L, min = 70L, sum = 150L))
+  expect_identical(vapply(res, .band_of, integer(1), which = "<5"),       # untouched band
+                   c(reference = 15L, max = 15L, min = 15L, sum = 30L))
+  expect_identical(.band_of(res$min, ">5", "superseded_resolution"), "suspected_cases:strata")
+  expect_true(is.na(.band_of(res$max, ">5", "superseded_resolution")))
+  # the disagreement is flagged whatever the rule
+  for (r in c("reference", "max", "min")) expect_true(.band_of(res[[r]], ">5", "superseded_below"))
+})
+
+test_that("strata sum ABOVE the full row: max keeps the strata, min the full row", {
+  oc <- .oc_x(); oc$suspected_cases[8] <- 60L      # >5 strata sum 90 > 80; male 10 + 60 = 70 > 60
+  age <- .rows_of_pull(oc, "age"); sex <- .rows_of_pull(oc, "sex")
+  w <- capture_warnings(mx <- .marg(age, over = "sex", superseded_strata = "max", metadata = TRUE))
+  mn <- suppressWarnings(.marg(age, over = "sex", superseded_strata = "min"))
+  expect_identical(c(.band_of(mx, ">5"), .band_of(mn, ">5")), c(90L, 80L))
+  expect_identical(.band_of(mx, ">5", "superseded_resolution"), "suspected_cases:strata")
+  expect_true(.band_of(mx, ">5", "superseded_exceed"))
+  # the warning names the rule and the OC
+  expect_length(w, 1)
+  expect_match(w, "superseded_strata = 'max'")
+  expect_match(w, "LARGER of the full row and the strata sum")
+  expect_match(w, "OC 1: 1 group\\(s\\) where the strata sum is ABOVE the full row")
+  # sex table
+  sx_max <- suppressWarnings(.marg(sex, over = "age", superseded_strata = "max"))
+  sx_min <- suppressWarnings(.marg(sex, over = "age", superseded_strata = "min"))
+  expect_identical(c(.sex_val(sx_max, 1L), .sex_val(sx_max, 0L)), c(70L, 35L))
+  expect_identical(c(.sex_val(sx_min, 1L), .sex_val(sx_min, 0L)), c(60L, 35L))
+})
+
+test_that("full row without count: max and min keep the strata, reference keeps NA", {
+  oc <- .oc_x(); oc$suspected_cases[5] <- NA_integer_   # >5 total without count
+  age <- .rows_of_pull(oc, "age")
+  out <- lapply(stats::setNames(.rules[1:3], .rules[1:3]), function(r)
+    suppressWarnings(.marg(age, over = "sex", superseded_strata = r, metadata = TRUE)))
+  expect_true(is.na(.band_of(out$reference, ">5")))
+  expect_identical(.band_of(out$max, ">5"), 80L)
+  expect_identical(.band_of(out$min, ">5"), 80L)
+  w <- capture_warnings(.marg(age, over = "sex", superseded_strata = "min"))
+  expect_match(w, "full row has no count but its strata do: the strata sum is kept")
+  w <- capture_warnings(.marg(age, over = "sex", superseded_strata = "reference"))
+  expect_match(w, "full row has no count but its strata do: the full row is kept \\(NA\\)")
+})
+
+test_that("strata partly without count: their sum counts NAs as 0 (na_counts = 'as_zero')", {
+  oc <- .oc_x(); oc$suspected_cases[8] <- NA_integer_   # >5 strata: NA + 30 -> 30
+  age <- .rows_of_pull(oc, "age")
+  mn <- suppressWarnings(.marg(age, over = "sex", superseded_strata = "min", metadata = TRUE))
+  mx <- suppressWarnings(.marg(age, over = "sex", superseded_strata = "max", metadata = TRUE))
+  expect_identical(c(.band_of(mn, ">5"), .band_of(mx, ">5")), c(30L, 80L))
+  expect_identical(.band_of(mn, ">5", "na_as_zero"), "suspected_cases:1")   # imputation visible
+  expect_true(is.na(.band_of(mx, ">5", "na_as_zero")))                     # strata not used
+})
+
+test_that("each count column is resolved independently", {
+  oc <- .oc_x()
+  oc$suspected_cases[8] <- 60L                     # >5 suspected: strata 90 > full 80
+  oc$deaths[c(5, 8, 9)] <- c(10L, 2L, 2L)          # >5 deaths:    strata  4 < full 10
+  age <- .rows_of_pull(oc, "age")
+  mx <- suppressWarnings(.marg(age, over = "sex", superseded_strata = "max", metadata = TRUE))
+  mn <- suppressWarnings(.marg(age, over = "sex", superseded_strata = "min", metadata = TRUE))
+  expect_identical(c(.band_of(mx, ">5"), .band_of(mx, ">5", "deaths")), c(90L, 10L))
+  expect_identical(c(.band_of(mn, ">5"), .band_of(mn, ">5", "deaths")), c(80L, 4L))
+  expect_identical(.band_of(mx, ">5", "superseded_resolution"), "suspected_cases:strata")
+  expect_identical(.band_of(mn, ">5", "superseded_resolution"), "deaths:strata")
+  # neither side is excluded from every sum
+  expect_identical(.band_of(mx, ">5", "n_superseded_dropped"), 0L)
+})
+
+test_that("strata winning on every count: the full row is the one dropped", {
+  oc <- .oc_x()
+  oc$suspected_cases[8] <- 60L                     # >5 suspected: strata 90 > 80
+  oc$deaths[c(5, 8, 9)] <- c(1L, 2L, 2L)           # >5 deaths:    strata  4 > 1
+  out <- suppressWarnings(.marg(.rows_of_pull(oc, "age"), over = "sex",
+                                superseded_strata = "max", metadata = TRUE))
+  expect_identical(c(.band_of(out, ">5"), .band_of(out, ">5", "deaths")), c(90L, 4L))
+  expect_identical(.band_of(out, ">5", "n_superseded_dropped"), 1L)       # the full row
+  expect_identical(.band_of(out, ">5", "superseded_resolution"), "deaths:strata | suspected_cases:strata")
+})
+
+test_that("max with phantom strata: one row per band, no parasite group, no NA", {
+  oc <- .oc_x(); oc$phantom[6:9] <- TRUE           # strata phantom, totals not
+  oc$suspected_cases[8] <- 60L                     # >5: strata win on suspected, tie on deaths
+  for (rule in c("max", "min")) {
+    out <- suppressWarnings(.marg(.rows_of_pull(oc, "age"), over = "sex", superseded_strata = rule))
+    expect_identical(nrow(out), 2L)
+    expect_false(anyNA(out$suspected_cases))
+    expect_false(anyNA(out$deaths))
+    expect_identical(c(.band_of(out, "<5"), .band_of(out, ">5")),
+                     if (rule == "max") c(15L, 90L) else c(15L, 80L))
+  }
+})
+
+test_that("max combined with an exact duplicate of a total", {
+  oc <- .oc_x(); oc <- rbind(oc, oc[4, ]); oc$id[10] <- "10"
+  oc$potential_duplicate[c(4, 10)] <- TRUE; oc$n_identical_obs[c(4, 10)] <- 2L
+  age <- .rows_of_pull(oc, "age")
+  # copies summed: full row 30 > strata 15, max keeps 30 and warns about the copies
+  w <- capture_warnings(out <- .marg(age, over = "sex", superseded_strata = "max"))
+  expect_identical(.band_of(out, "<5"), 30L)
+  expect_true(any(grepl("potential duplicates", w)))
+  # one copy kept: 15 = 15, tie, no warning
+  w <- capture_warnings(out <- .marg(age, over = "sex", superseded_strata = "max",
+                                     drop_exact_duplicates = TRUE))
+  expect_identical(.band_of(out, "<5"), 15L)
+  expect_length(w, 0)
+  # min with copies summed: the strata (15) are kept instead of the doubled total
+  out <- suppressWarnings(.marg(age, over = "sex", superseded_strata = "min"))
+  expect_identical(.band_of(out, "<5"), 15L)
+})
+
+test_that("superseded_resolution is a metadata column only", {
+  age <- .rows_of_pull(.oc_x(), "age")
+  expect_true("superseded_resolution" %in% names(.marg(age, over = "sex", metadata = TRUE)))
+  expect_false("superseded_resolution" %in% names(.marg(age, over = "sex")))
+})
+
+test_that("sf input with max: geometry is re-attached", {
+  oc <- .oc_x(); oc$suspected_cases[8] <- 60L
+  age   <- .rows_of_pull(oc, "age")
+  geoms <- sf::st_sfc(lapply(seq_len(nrow(age)), function(i) sf::st_point(c(0, 0))), crs = 4326)
+  out   <- suppressWarnings(.marg(sf::st_sf(age, geojson = geoms), over = "sex", superseded_strata = "max"))
+  expect_s3_class(out, "sf")
+  expect_identical(nrow(out), 2L)
+  expect_identical(sort(out$suspected_cases), c(15L, 90L))
 })
 
 # ============================================================================
@@ -599,14 +793,18 @@ test_that("age and sex wrappers aggregate by default and return raw rows on requ
   expect_true(all(.strata_cols %in% names(ra)))
   expect_true(all(.strata_cols %in% names(rs)))
   # ... which feed marginalize_strata() directly
-  expect_equal(.marg(ra, over = "sex", drop_superseded_strata = TRUE), a)
-  expect_equal(.marg(rs, over = "age", drop_superseded_strata = TRUE), s)
+  expect_equal(.marg(ra, over = "sex", superseded_strata = "reference"), a)
+  expect_equal(.marg(rs, over = "age", superseded_strata = "reference"), s)
 
-  # drop_superseded_strata = FALSE: total + strata are added (double counting)
-  a0 <- .call_fake(read_taxonomy_age_sql, drop_superseded_strata = FALSE)
-  s0 <- .call_fake(read_taxonomy_sex_sql, drop_superseded_strata = FALSE)
+  # superseded_strata = "sum": total + strata are added (double counting)
+  a0 <- .call_fake(read_taxonomy_age_sql, superseded_strata = "sum")
+  s0 <- .call_fake(read_taxonomy_sex_sql, superseded_strata = "sum")
   expect_identical(c(.band(a0, "<5"), .band(a0, ">5")), c(30L, 160L))
   expect_identical(c(.sex_val(s0, 1L), .sex_val(s0, 0L)), c(120L, 70L))
+
+  # max / min are forwarded (collection X is consistent: same table as the default)
+  expect_equal(.call_fake(read_taxonomy_age_sql, superseded_strata = "max"), a)
+  expect_equal(.call_fake(read_taxonomy_sex_sql, superseded_strata = "min"), s)
 
   # metadata is passed through
   expect_true("superseded_mismatch" %in% names(.call_fake(read_taxonomy_age_sql, metadata = TRUE)))
@@ -707,7 +905,7 @@ for (nm in names(.agg_wrappers)) {
     skip_if_no_db()
     raw <- .pull(fn)                               # aggregate = FALSE
     agg <- .pull(fn, aggregate = TRUE)             # defaults of the wrapper
-    ref <- suppressWarnings(.marg(raw, over = over, drop_superseded_strata = TRUE))
+    ref <- suppressWarnings(.marg(raw, over = over, superseded_strata = "reference"))
     expect_true(isTRUE(all.equal(agg, ref)))
     expect_true(nrow(agg) <= nrow(raw))
     # Discarding superseded strata can only lower the totals (compared, never printed)

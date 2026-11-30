@@ -1471,19 +1471,23 @@ read_taxonomy_locationperiods_sql <- function(username, password, location_perio
 #'     EPSG:4326, empty geometry for observations without location period or
 #'     without shape. Default FALSE: plain data.frame, no geometry.
 #'   \item Aggregation (age and sex pulls only): see \code{marginalize_strata}.
-#'     With \code{drop_superseded_strata = TRUE} (default), a stratified
-#'     observation is discarded when a "full" row exists for the same
-#'     collection, dates, location and \code{primary}: for the age table, a row
-#'     without sex supersedes the sex-stratified rows of the same age; for the
-#'     sex table, a row without age supersedes the age-stratified rows of the
-#'     same sex. The full row is kept even when it differs from the sum of the
-#'     discarded strata: such groups are only flagged, never corrected. The
+#'     A stratified observation is paired with a "full" row when one exists
+#'     for the same collection, dates, location and \code{primary}: for the
+#'     age table, a row without sex is the full row of the sex-stratified rows
+#'     of the same age; for the sex table, a row without age is the full row of
+#'     the age-stratified rows of the same sex. \code{superseded_strata} says
+#'     which side is counted: \code{"reference"} (default) keeps the full
+#'     row; \code{"max"} / \code{"min"} keep, for each count column
+#'     separately, the larger / smaller of the full row and the sum of its
+#'     strata; \code{"sum"} does not pair rows and adds everything (double
+#'     counting). Disagreements are flagged, never corrected. The
 #'     warning names the observation collections to check and says whether
 #'     the strata sum is above the full row (impossible for a true total,
 #'     listed first), below it, or whether the full row has no count; with
 #'     \code{metadata = TRUE}, columns \code{superseded_exceed},
 #'     \code{superseded_below} and \code{superseded_full_missing} locate the
-#'     groups. Age values are compared as stored: no normalisation of
+#'     groups and \code{superseded_resolution} says where the strata were
+#'     kept instead of the full row. Age values are compared as stored: no normalisation of
 #'     notation (clean data assumed). The age and the sex tables are not
 #'     nested: an observation with an age but no sex appears only in the age
 #'     table, and conversely.
@@ -1515,10 +1519,12 @@ read_taxonomy_locationperiods_sql <- function(username, password, location_perio
 #'   or "strict". Only used when \code{aggregate = TRUE}.
 #' @param drop_exact_duplicates passed to \code{marginalize_strata} (default
 #'   FALSE). Only used when \code{aggregate = TRUE}.
-#' @param drop_superseded_strata passed to \code{marginalize_strata} (default
-#'   TRUE in these two pulls, FALSE in \code{marginalize_strata} itself). Only
-#'   used when \code{aggregate = TRUE}. With FALSE, a full row and its strata
-#'   are added together (double counting).
+#' @param superseded_strata passed to \code{marginalize_strata}: how a full
+#'   row and its strata are resolved. One of \code{"reference"} (default: the
+#'   full row is kept), \code{"max"}, \code{"min"} (per count column, the
+#'   larger / smaller of the full row and the strata sum) or \code{"sum"}
+#'   (no pairing: full row and strata are added, double counting). Only used
+#'   when \code{aggregate = TRUE}.
 #' @param metadata passed to \code{marginalize_strata} (default FALSE). Only
 #'   used when \code{aggregate = TRUE}.
 #' @return A data.frame (one row per observation if \code{aggregate = FALSE},
@@ -1529,27 +1535,43 @@ read_taxonomy_locationperiods_sql <- function(username, password, location_perio
 #' @name taxonomy_strata_pulls
 NULL
 
+# Rules accepted by superseded_strata (the first one is the default)
+.superseded_rules <- c("reference", "max", "min", "sum")
+
+#' @title Validate superseded_strata
+#' @description Like match.arg(), but an invalid value raises an error of class
+#'   "taxdat_arg_error". The full default vector gives "reference".
+#' @return the rule, a single string
+#' @noRd
+.match_superseded_rule <- function(x) {
+  if (identical(x, .superseded_rules)) return("reference")
+  if (!(is.character(x) && length(x) == 1 && !is.na(x) && x %in% .superseded_rules)) {
+    .taxdat_arg_error("superseded_strata must be one of ",
+                      paste0('"', .superseded_rules, '"', collapse = ", "), ".")
+  }
+  x
+}
+
 #' @title Validate the aggregation arguments of the age/sex pulls
 #' @description Called before any connection so that a bad call fails fast.
 #'   Argument errors have class "taxdat_arg_error".
-#' @param superseded_supplied TRUE when the caller set drop_superseded_strata
-#'   explicitly (its default is TRUE, so a warning on the default would be noise).
+#' @param superseded_supplied TRUE when the caller set superseded_strata
+#'   explicitly (it has a default, so a warning on the default would be noise).
 #' @noRd
 .check_aggregation_args <- function(aggregate, drop_exact_duplicates,
-                                    drop_superseded_strata, metadata,
+                                    superseded_strata, metadata,
                                     superseded_supplied = FALSE) {
   is_flag <- function(x) is.logical(x) && length(x) == 1 && !is.na(x)
   if (!is_flag(aggregate))              .taxdat_arg_error("aggregate must be TRUE or FALSE.")
   if (!is_flag(drop_exact_duplicates))  .taxdat_arg_error("drop_exact_duplicates must be TRUE or FALSE.")
-  if (!is_flag(drop_superseded_strata)) .taxdat_arg_error("drop_superseded_strata must be TRUE or FALSE.")
+  rule <- .match_superseded_rule(superseded_strata)
   if (!is_flag(metadata))               .taxdat_arg_error("metadata must be TRUE or FALSE.")
   # Aggregation options are meaningless on a raw pull: make that visible
-  if (!aggregate && (drop_exact_duplicates || metadata ||
-                     (superseded_supplied && drop_superseded_strata))) {
-    warning("drop_exact_duplicates, drop_superseded_strata and metadata are ",
+  if (!aggregate && (drop_exact_duplicates || metadata || superseded_supplied)) {
+    warning("drop_exact_duplicates, superseded_strata and metadata are ",
             "ignored when aggregate = FALSE.")
   }
-  invisible(TRUE)
+  rule
 }
 
 #' @rdname taxonomy_strata_pulls
@@ -1564,14 +1586,14 @@ read_taxonomy_age_sql <- function(username, password, locations = NULL,
                                   aggregate = TRUE,
                                   na_counts = c("as_zero", "strict"),
                                   drop_exact_duplicates = FALSE,
-                                  drop_superseded_strata = TRUE,
+                                  superseded_strata = c("reference", "max", "min", "sum"),
                                   metadata = FALSE,
                                   dbname = "CholeraTaxonomy_production") {
   # Validate aggregation arguments before any connection is opened
   na_counts <- match.arg(na_counts)
-  .check_aggregation_args(aggregate, drop_exact_duplicates, drop_superseded_strata,
-                          metadata,
-                          superseded_supplied = !missing(drop_superseded_strata))
+  superseded_strata <- .check_aggregation_args(
+    aggregate, drop_exact_duplicates, superseded_strata, metadata,
+    superseded_supplied = !missing(superseded_strata))
 
   # Raw pull: observations carrying at least one usable age value
   df <- .read_taxonomy_strata_sql(
@@ -1587,7 +1609,7 @@ read_taxonomy_age_sql <- function(username, password, locations = NULL,
   # Age table: sum over sex
   marginalize_strata(df, over = "sex", na_counts = na_counts,
                      drop_exact_duplicates = drop_exact_duplicates,
-                     drop_superseded_strata = drop_superseded_strata,
+                     superseded_strata = superseded_strata,
                      metadata = metadata)
 }
 
@@ -1603,14 +1625,14 @@ read_taxonomy_sex_sql <- function(username, password, locations = NULL,
                                   aggregate = TRUE,
                                   na_counts = c("as_zero", "strict"),
                                   drop_exact_duplicates = FALSE,
-                                  drop_superseded_strata = TRUE,
+                                  superseded_strata = c("reference", "max", "min", "sum"),
                                   metadata = FALSE,
                                   dbname = "CholeraTaxonomy_production") {
   # Validate aggregation arguments before any connection is opened
   na_counts <- match.arg(na_counts)
-  .check_aggregation_args(aggregate, drop_exact_duplicates, drop_superseded_strata,
-                          metadata,
-                          superseded_supplied = !missing(drop_superseded_strata))
+  superseded_strata <- .check_aggregation_args(
+    aggregate, drop_exact_duplicates, superseded_strata, metadata,
+    superseded_supplied = !missing(superseded_strata))
 
   # Raw pull: observations carrying a sex value
   df <- .read_taxonomy_strata_sql(
@@ -1626,7 +1648,7 @@ read_taxonomy_sex_sql <- function(username, password, locations = NULL,
   # Sex table: sum over age
   marginalize_strata(df, over = "age", na_counts = na_counts,
                      drop_exact_duplicates = drop_exact_duplicates,
-                     drop_superseded_strata = drop_superseded_strata,
+                     superseded_strata = superseded_strata,
                      metadata = metadata)
 }
 
@@ -1656,23 +1678,37 @@ read_taxonomy_sex_sql <- function(username, password, locations = NULL,
 #'   \item With \code{drop_exact_duplicates = TRUE}, only the lowest id of
 #'     each set of potential duplicates (identical aggregated strata) is
 #'     summed.
-#'   \item With \code{drop_superseded_strata = TRUE}, a "full" row supersedes
-#'     the stratified rows it contains: for \code{over = "sex"} a row without
-#'     sex supersedes the sex-stratified rows of the same age; for
-#'     \code{over = "age"} a row without age supersedes the age-stratified
-#'     rows of the same (recoded) sex. Rows must also be equal on collection,
-#'     governance fields, dates, location and \code{primary} (counts and
-#'     \code{phantom} are not compared). The full row is kept even when it
-#'     differs from the sum of the discarded strata: such groups are flagged,
-#'     never corrected. The warning names the observation collections to check
-#'     and the kind of disagreement: strata sum ABOVE the full row (impossible
-#'     for a true total, listed first), BELOW it (strata possibly incomplete),
-#'     or full row without count while its strata have one. With
-#'     \code{metadata = TRUE}, columns \code{superseded_exceed},
-#'     \code{superseded_below} and \code{superseded_full_missing} locate the
-#'     groups (\code{superseded_mismatch}: any of the three). Age values are compared as
-#'     stored (no normalisation of notation: clean data assumed). A sex that
-#'     is present but unrecognised is never matched.
+#'   \item Unless \code{superseded_strata = "sum"}, a "full" row is paired
+#'     with the stratified rows it contains: for \code{over = "sex"} a row
+#'     without sex is the full row of the sex-stratified rows of the same age;
+#'     for \code{over = "age"} a row without age is the full row of the
+#'     age-stratified rows of the same (recoded) sex. Rows must also be equal
+#'     on collection, governance fields, dates, location and \code{primary}
+#'     (counts and \code{phantom} are not compared). For each pair and each
+#'     count column, the rule decides which side enters the sum:
+#'     \code{"reference"} the full row (always, even when it is NA);
+#'     \code{"max"} / \code{"min"} the larger / smaller of the full row and
+#'     the strata sum (ties: the full row; when one side is NA, the other).
+#'     The columns are resolved independently: the suspected cases may come
+#'     from the strata and the deaths from the full row. A tied column (equal
+#'     values, or both missing) follows the side kept for the other columns,
+#'     which has no numeric effect. With \code{"sum"},
+#'     nothing is paired and full row and strata are added (double counting).
+#'     Disagreements are flagged, never corrected. The warning names the
+#'     observation collections to check and the kind of disagreement: strata
+#'     sum ABOVE the full row (impossible for a true total, listed first),
+#'     BELOW it (strata possibly incomplete), or full row without count while
+#'     its strata have one. With \code{metadata = TRUE}, columns
+#'     \code{superseded_exceed}, \code{superseded_below} and
+#'     \code{superseded_full_missing} locate the groups
+#'     (\code{superseded_mismatch}: any of the three) and
+#'     \code{superseded_resolution} lists the count columns where the strata
+#'     were kept instead of the full row. When the full row and its strata
+#'     fall in different groups (different \code{phantom}) and the columns are
+#'     resolved differently, each group carries only the columns it won (NA
+#'     elsewhere). Age values are compared as stored (no normalisation of
+#'     notation: clean data assumed). A sex that is present but unrecognised
+#'     is never matched.
 #'   \item A message always reports the number of groups where NAs were
 #'     counted as 0 and the number of groups containing potential
 #'     duplicates, whatever the value of \code{metadata}. A warning is raised
@@ -1687,24 +1723,28 @@ read_taxonomy_sex_sql <- function(username, password, locations = NULL,
 #' @param na_counts "as_zero" (default) or "strict", see Details.
 #' @param drop_exact_duplicates keep one copy of each set of potential
 #'   duplicates before summing (default FALSE).
-#' @param drop_superseded_strata if TRUE, stratified observations are excluded
-#'   from the sums when a full row exists that is equal on collection,
-#'   governance fields, dates, location and primary. With \code{over = "sex"} a
-#'   full row has no sex value and supersedes the sex-stratified rows of the
-#'   same age; with \code{over = "age"} a full row has no age value and
-#'   supersedes the age-stratified rows of the same sex (an unrecognised sex is
+#' @param superseded_strata how a full row and its strata are resolved, see
+#'   Details: \code{"reference"} (default: the full row is kept),
+#'   \code{"max"}, \code{"min"} (per count column, the larger / smaller of
+#'   the full row and the strata sum) or \code{"sum"} (no pairing, everything
+#'   is added). With \code{over = "sex"} a full row has no sex value; with
+#'   \code{over = "age"} a full row has no age value (an unrecognised sex is
 #'   never matched). Counts and phantom are not compared. Not defined for
-#'   \code{over = "none"}. Default FALSE here (TRUE in the age and sex pulls).
+#'   \code{over = "none"} (ignored, with a warning when set explicitly).
 #' @param metadata if TRUE, adds traceability columns: \code{location_via_fallback},
 #'   \code{n_source_rows},
 #'   \code{sex_values} / \code{age_values} (values of the summed variable;
 #'   absent when over = "none"), \code{sex_raw_values} (over = "age" or
 #'   "none"), \code{na_as_zero}, \code{potential_duplicate},
 #'   \code{n_duplicate_sources}, \code{n_duplicates_dropped},
-#'   \code{n_superseded_dropped}, \code{superseded_mismatch} (any of the
+#'   \code{n_superseded_dropped} (rows excluded from every sum by the rule:
+#'   the strata, or the full row when the strata win on every count column),
+#'   \code{superseded_mismatch} (any of the
 #'   next three), \code{superseded_exceed} (strata sum above the full row),
 #'   \code{superseded_below} (strata sum below the full row),
-#'   \code{superseded_full_missing} (full row without count, strata with one)
+#'   \code{superseded_full_missing} (full row without count, strata with one),
+#'   \code{superseded_resolution} (count columns where the strata were kept
+#'   instead of the full row, e.g. "suspected_cases:strata"; NA when none)
 #'   and \code{source_ids}. Default FALSE: group key
 #'   (without \code{location_via_fallback}), kept variables and summed counts only.
 #' @return A data.frame, one row per group; an sf object (geometry
@@ -1716,10 +1756,13 @@ read_taxonomy_sex_sql <- function(username, password, locations = NULL,
 marginalize_strata <- function(df, over = c("sex", "age", "none"),
                                na_counts = c("as_zero", "strict"),
                                drop_exact_duplicates = FALSE,
-                               drop_superseded_strata = FALSE,
+                               superseded_strata = c("reference", "max", "min", "sum"),
                                metadata = FALSE) {
   over      <- match.arg(over)
   na_counts <- match.arg(na_counts)
+  superseded_supplied <- !missing(superseded_strata)
+  superseded_strata   <- match.arg(superseded_strata)
+  pairing <- superseded_strata != "sum" && over != "none"
 
   # ---- Input checks -----------------------------------------------------------
   required <- c("id", "observation_collection_id", "is_public", "unified", "status",
@@ -1777,82 +1820,118 @@ marginalize_strata <- function(df, over = c("sex", "age", "none"),
     df$.dropped <- is_extra
   }
 
-  # ---- Optional: discard strata superseded by a "full" row ---------------------
+  # ---- Pair strata with their "full" row and resolve each count -------------
   # over = "sex" (age table): a full row has no sex value at all (sex_raw missing);
-  #   it supersedes the sex-stratified rows equal on the age columns.
-  # over = "age" (sex table): a full row has no age value at all; it supersedes
-  #   the age-stratified rows with the same (recoded) sex.
+  #   it is paired with the sex-stratified rows equal on the age columns.
+  # over = "age" (sex table): a full row has no age value at all; it is paired
+  #   with the age-stratified rows with the same (recoded) sex.
   # In both cases the rows must also be equal on collection, governance fields,
   # dates, location and primary. Counts and phantom are NOT compared.
-  # Superseded rows are excluded from the sums via .dropped, like exact duplicates.
   # A sex present but unrecognised (sex NA) is never matched in the sex table.
   # Age values are compared as stored (no normalisation of notation).
-  df$.superseded   <- FALSE
+  # For each pair and each count column, superseded_strata decides which side
+  # enters the sum ("reference": the full row; "max"/"min": the larger/smaller
+  # of the full row and the strata sum). The losing side is excluded from that
+  # column's sum only, through the per-column masks .drop_<count column>.
+  df$.superseded   <- FALSE   # stratified row paired with a full row
   df$.sup_mismatch <- FALSE
   df$.sup_exceed   <- FALSE
   df$.sup_below    <- FALSE
   df$.sup_full_na  <- FALSE
-  if (isTRUE(drop_superseded_strata)) {
-    if (over == "none") {
-      warning("drop_superseded_strata is not defined for over = 'none': ignored.")
+  full_paired <- logical(nrow(df))                   # full row of a pair
+  strata_win  <- stats::setNames(rep(list(logical(nrow(df))), length(count_cols)),
+                                 count_cols)         # per row: its pair keeps the strata
+  strata_better <- strata_win                        # same, strict wins only (traceability)
+  if (over == "none" && superseded_supplied && superseded_strata != "sum") {
+    warning("superseded_strata is not defined for over = 'none': ignored.")
+  }
+  if (pairing) {
+    key_cols <- c("observation_collection_id", "is_public", "unified", "status",
+                  "time_left", "time_right", "primary",
+                  "location_id", "location_period_id")
+    has_age <- !(is.na(df$age_l) & is.na(df$age_r) & is.na(df$age))
+    has_sex <- !is.na(df$sex_raw)
+    if (over == "sex") {
+      eligible <- has_age                         # rows without age are never matched
+      is_full  <- !has_sex                        # full row: no sex value at all
+      var_cols <- df[, age_cols, drop = FALSE]    # age must be equal
     } else {
-      key_cols <- c("observation_collection_id", "is_public", "unified", "status",
-                    "time_left", "time_right", "primary",
-                    "location_id", "location_period_id")
-      has_age <- !(is.na(df$age_l) & is.na(df$age_r) & is.na(df$age))
-      has_sex <- !is.na(df$sex_raw)
-      if (over == "sex") {
-        eligible <- has_age                         # rows without age are never matched
-        is_full  <- !has_sex                        # full row: no sex value at all
-        var_cols <- df[, age_cols, drop = FALSE]    # age must be equal
-      } else {
-        eligible <- !is.na(df$sex)                  # unrecognised sex is never matched
-        is_full  <- !has_age                        # full row: no age value at all
-        var_cols <- data.frame(sex = df$sex)        # recoded sex must be equal
-      }
-      # NA is pasted as "NA", so two NA values compare equal
-      key <- do.call(paste, c(df[, key_cols, drop = FALSE], var_cols, sep = "\r"))
-      df$.superseded <- eligible & !is_full & (key %in% key[eligible & is_full])
-
-      # Discrepancy check: FLAG ONLY, nothing is corrected. For each key, compare
-      # the counts of the kept full row(s) with the sum of the discarded strata.
-      # Exact duplicates dropped above are ignored on both sides.
-      if (any(df$.superseded)) {
-        dup_dropped <- df$.dropped
-        full_rows   <- eligible & is_full & !dup_dropped
-        strata_rows <- df$.superseded & !dup_dropped
-        sup_keys    <- unique(key[df$.superseded])
-        # Sum of a count per key; NA when the key has no non-missing value
-        key_sum <- function(x, rows) {
-          g <- split(x[rows], factor(match(key[rows], sup_keys), levels = seq_along(sup_keys)))
-          vapply(g, function(z) {
-            if (length(z) == 0 || all(is.na(z))) NA_real_ else as.numeric(sum(z, na.rm = TRUE))
-          }, numeric(1))
-        }
-        # Three kinds of disagreement, per key (a key can have several, one per
-        # count column):
-        #   above   : strata sum > full row. Impossible for a true total
-        #             (most likely a coding error)
-        #   below   : strata sum < full row. Strata possibly incomplete
-        #   full_na : the full row has no count while its strata have one
-        above   <- rep(FALSE, length(sup_keys))
-        below   <- rep(FALSE, length(sup_keys))
-        full_na <- rep(FALSE, length(sup_keys))
-        for (cc in count_cols) {
-          f <- key_sum(df[[cc]], full_rows)
-          s <- key_sum(df[[cc]], strata_rows)
-          above   <- above   | (!is.na(s) & !is.na(f) & s > f)
-          below   <- below   | (!is.na(s) & !is.na(f) & s < f)
-          full_na <- full_na | (!is.na(s) & is.na(f))
-        }
-        in_pair <- full_rows | df$.superseded
-        df$.sup_exceed   <- in_pair & (key %in% sup_keys[above])
-        df$.sup_below    <- in_pair & (key %in% sup_keys[below])
-        df$.sup_full_na  <- in_pair & (key %in% sup_keys[full_na])
-        df$.sup_mismatch <- df$.sup_exceed | df$.sup_below | df$.sup_full_na
-      }
-      df$.dropped <- df$.dropped | df$.superseded   # .dropped = excluded from sums
+      eligible <- !is.na(df$sex)                  # unrecognised sex is never matched
+      is_full  <- !has_age                        # full row: no age value at all
+      var_cols <- data.frame(sex = df$sex)        # recoded sex must be equal
     }
+    # NA is pasted as "NA", so two NA values compare equal
+    key <- do.call(paste, c(df[, key_cols, drop = FALSE], var_cols, sep = "\r"))
+    df$.superseded <- eligible & !is_full & (key %in% key[eligible & is_full])
+
+    # Per key and count column: f = full row(s), s = sum of the strata.
+    # Exact duplicates dropped above are ignored on both sides.
+    if (any(df$.superseded)) {
+      dup_dropped <- df$.dropped
+      full_rows   <- eligible & is_full & !dup_dropped
+      strata_rows <- df$.superseded & !dup_dropped
+      sup_keys    <- unique(key[df$.superseded])
+      full_paired <- eligible & is_full & (key %in% sup_keys)
+      # Sum of a count per key; NA when the key has no non-missing value
+      key_sum <- function(x, rows) {
+        g <- split(x[rows], factor(match(key[rows], sup_keys), levels = seq_along(sup_keys)))
+        vapply(g, function(z) {
+          if (length(z) == 0 || all(is.na(z))) NA_real_ else as.numeric(sum(z, na.rm = TRUE))
+        }, numeric(1))
+      }
+      # Three kinds of disagreement, per key (a key can have several, one per
+      # count column), flagged whatever the rule:
+      #   above   : strata sum > full row. Impossible for a true total
+      #             (most likely a coding error)
+      #   below   : strata sum < full row. Strata possibly incomplete
+      #   full_na : the full row has no count while its strata have one
+      above   <- rep(FALSE, length(sup_keys))
+      below   <- rep(FALSE, length(sup_keys))
+      full_na <- rep(FALSE, length(sup_keys))
+      win <- tie <- list()
+      for (cc in count_cols) {
+        f <- key_sum(df[[cc]], full_rows)
+        s <- key_sum(df[[cc]], strata_rows)
+        above   <- above   | (!is.na(s) & !is.na(f) & s > f)
+        below   <- below   | (!is.na(s) & !is.na(f) & s < f)
+        full_na <- full_na | (!is.na(s) & is.na(f))
+        # Strict win of the strata for this column, under the rule
+        win[[cc]] <- switch(superseded_strata,
+                            reference = rep(FALSE, length(sup_keys)),
+                            max       = !is.na(s) & (is.na(f) | s > f),
+                            min       = !is.na(s) & (is.na(f) | s < f))
+        tie[[cc]] <- (is.na(s) & is.na(f)) | (!is.na(s) & !is.na(f) & s == f)
+      }
+      # A tie (equal values, or both missing) has no numeric effect: it follows
+      # the side kept for the other columns, so that a full row and strata in
+      # different groups (different phantom) are not split column by column.
+      any_win <- Reduce(`|`, win)
+      for (cc in count_cols) {
+        strata_win[[cc]]    <- key %in% sup_keys[win[[cc]] | (tie[[cc]] & any_win)]
+        strata_better[[cc]] <- key %in% sup_keys[win[[cc]]]
+      }
+      in_pair <- full_paired | df$.superseded
+      df$.sup_exceed   <- in_pair & (key %in% sup_keys[above])
+      df$.sup_below    <- in_pair & (key %in% sup_keys[below])
+      df$.sup_full_na  <- in_pair & (key %in% sup_keys[full_na])
+      df$.sup_mismatch <- df$.sup_exceed | df$.sup_below | df$.sup_full_na
+    }
+  }
+  # Exclusion from each column's sum: exact duplicate, or losing side of a pair
+  rule_out <- lapply(count_cols, function(cc) {
+    (df$.superseded & !strata_win[[cc]]) | (full_paired & strata_win[[cc]])
+  })
+  names(rule_out) <- count_cols
+  for (cc in count_cols) df[[paste0(".drop_", cc)]] <- df$.dropped | rule_out[[cc]]
+  df$.rule_out_all <- Reduce(`&`, rule_out)          # excluded from every sum by the rule
+  # Columns where the strata were kept instead of the full row (traceability)
+  in_any_pair <- full_paired | df$.superseded
+  df$.resolution <- ""
+  for (cc in count_cols) {
+    hit <- in_any_pair & strata_better[[cc]]
+    df$.resolution[hit] <- ifelse(nzchar(df$.resolution[hit]),
+                                  paste0(df$.resolution[hit], " | ", cc, ":strata"),
+                                  paste0(cc, ":strata"))
   }
 
   # ---- Label of the summed variable, per observation (traceability only)
@@ -1870,12 +1949,13 @@ marginalize_strata <- function(df, over = c("sex", "age", "none"),
     if (na_counts == "strict" && anyNA(x)) return(NA_integer_)
     as.integer(sum(x, na.rm = TRUE))                         # "as_zero": NAs count as 0
   }
-  na_detail <- function(sch, cch, dth, keep) {
+  na_detail <- function(sch, cch, dth, keep_s, keep_c, keep_d) {
     if (na_counts == "strict") return(NA_character_)         # nothing imputed in strict mode
     vals  <- list(suspected_cases = sch, confirmed_cases = cch, deaths = dth)
+    keeps <- list(suspected_cases = keep_s, confirmed_cases = keep_c, deaths = keep_d)
     parts <- character(0)
     for (nm in count_cols) {
-      x <- vals[[nm]][keep]
+      x <- vals[[nm]][keeps[[nm]]]
       n_na <- sum(is.na(x))
       if (n_na > 0 && n_na < length(x)) parts <- c(parts, paste0(nm, ":", n_na))
     }
@@ -1890,23 +1970,28 @@ marginalize_strata <- function(df, over = c("sex", "age", "none"),
   out <- dplyr::summarise(
     grouped,
     .sex_raw_values       = paste(sort(unique(.data$sex_raw)), collapse = ","),
-    .suspected_cases      = sum_count(.data$suspected_cases, !.data$.dropped),
-    .confirmed_cases      = sum_count(.data$confirmed_cases, !.data$.dropped),
-    .deaths               = sum_count(.data$deaths,          !.data$.dropped),
+    .suspected_cases      = sum_count(.data$suspected_cases, !.data$.drop_suspected_cases),
+    .confirmed_cases      = sum_count(.data$confirmed_cases, !.data$.drop_confirmed_cases),
+    .deaths               = sum_count(.data$deaths,          !.data$.drop_deaths),
     .n_source_rows        = dplyr::n(),
     .values               = paste(sort(unique(.data$.value)), collapse = ","),
     .na_as_zero           = na_detail(.data$suspected_cases, .data$confirmed_cases,
-                                      .data$deaths, !.data$.dropped),
+                                      .data$deaths, !.data$.drop_suspected_cases,
+                                      !.data$.drop_confirmed_cases, !.data$.drop_deaths),
     .potential_duplicate  = any(.data$potential_duplicate),
     .n_duplicate_sources  = sum(.data$potential_duplicate),
     .n_duplicates_dropped = sum(.data$.dropped & !.data$.superseded),
-    .n_superseded_dropped = sum(.data$.superseded),
+    .n_superseded_dropped = sum(.data$.rule_out_all),
     .superseded_mismatch  = any(.data$.sup_mismatch),
     .superseded_exceed    = any(.data$.sup_exceed),
     .superseded_below     = any(.data$.sup_below),
     .superseded_full_missing = any(.data$.sup_full_na),
+    .superseded_resolution = {
+      r <- sort(unique(unlist(strsplit(.data$.resolution, " | ", fixed = TRUE))))
+      if (length(r) == 0) NA_character_ else paste(r, collapse = " | ")
+    },
     # internal: identical observations actually summed together (>= 2 copies kept)
-    .dup_summed           = sum(.data$potential_duplicate & !.data$.dropped) > 1,
+    .dup_summed           = sum(.data$potential_duplicate & !.data$.dropped & !.data$.rule_out_all) > 1,
     .source_ids           = paste(.data$id[order(as.numeric(.data$id))], collapse = ","),
     .groups = "drop"
   )
@@ -1921,8 +2006,9 @@ marginalize_strata <- function(df, over = c("sex", "age", "none"),
   }
   if (over == "sex") out$sex_raw_values <- NULL   # sex_values is enough in the age table
 
-  # Groups made only of superseded rows disappear: their full row sits in another
-  # group (e.g. when phantom differs, which is not part of the rule key)
+  # Groups whose rows are all excluded from every sum by the rule disappear: the
+  # side kept sits in another group (e.g. when phantom differs, which is not
+  # part of the rule key)
   out <- out[out$n_superseded_dropped < out$n_source_rows, , drop = FALSE]
 
   out <- out[order(as.numeric(out$observation_collection_id), out$time_left, out$location_name), ]
@@ -1956,12 +2042,26 @@ marginalize_strata <- function(df, over = c("sex", "age", "none"),
   }
 
   # ---- Warning: full row and its discarded strata disagree ---------------------
-  if (isTRUE(drop_superseded_strata) && over != "none") {
+  if (pairing) {
     n_sup  <- sum(df$.superseded)
     n_mism <- sum(out$superseded_mismatch)
-    txt <- sprintf(paste0("marginalize_strata: %d stratified observation(s) discarded in favour of a full row; ",
-                          "%d group(s) where the full row and the sum of its discarded strata disagree."),
-                   n_sup, n_mism)
+    txt <- if (superseded_strata == "reference") {
+      sprintf(paste0("marginalize_strata: %d stratified observation(s) discarded in favour of a full row; ",
+                     "%d group(s) where the full row and the sum of its discarded strata disagree."),
+              n_sup, n_mism)
+    } else {
+      sprintf(paste0("marginalize_strata (superseded_strata = '%s'): %d stratified observation(s) paired with a full row; ",
+                     "%d group(s) where the full row and the sum of its strata disagree; ",
+                     "the strata were kept instead of the full row in %d group(s)."),
+              superseded_strata, n_sup, n_mism, sum(!is.na(out$superseded_resolution)))
+    }
+    rule_txt <- switch(superseded_strata,
+      reference = "The full row is kept in every case (nothing is corrected). ",
+      max = paste0("For each count column, the LARGER of the full row and the strata sum is kept ",
+                   "(ties: the full row; a missing side: the other one). "),
+      min = paste0("For each count column, the SMALLER of the full row and the strata sum is kept ",
+                   "(ties: the full row; a missing side: the other one). "))
+    nofull_txt <- if (superseded_strata == "reference") "the full row is kept (NA)" else "the strata sum is kept"
     if (n_mism > 0) {
       # One line per observation collection and kind of disagreement; the
       # impossible case (strata sum above the full row) comes first
@@ -1982,18 +2082,18 @@ marginalize_strata <- function(df, over = c("sex", "age", "none"),
             sprintf("  OC %s: %d group(s) where the strata sum is BELOW the full row: strata possibly incomplete",
                     oc, as.integer(n_below[oc])),
           if (n_nofull[oc] > 0)
-            sprintf("  OC %s: %d group(s) where the full row has no count but its strata do: the full row is kept (NA)",
-                    oc, as.integer(n_nofull[oc])))
+            sprintf("  OC %s: %d group(s) where the full row has no count but its strata do: %s",
+                    oc, as.integer(n_nofull[oc]), nofull_txt))
       }))
       txt <- paste0(
         txt,
-        "\nThe full row is kept in every case (nothing is corrected). ",
+        "\n", rule_txt,
         "Observation collections to check in the source data:\n",
         paste(oc_lines, collapse = "\n"),
         if (length(oc_ids) > length(shown)) sprintf("\n  ... and %d more", length(oc_ids) - length(shown)) else "",
         "\n",
-        if (!isTRUE(metadata)) "Use metadata = TRUE (columns superseded_exceed, superseded_below, superseded_full_missing, source_ids) to locate the groups."
-        else "See columns superseded_exceed, superseded_below, superseded_full_missing and source_ids.")
+        if (!isTRUE(metadata)) "Use metadata = TRUE (columns superseded_exceed, superseded_below, superseded_full_missing, superseded_resolution, source_ids) to locate the groups."
+        else "See columns superseded_exceed, superseded_below, superseded_full_missing, superseded_resolution and source_ids.")
       warning(txt, call. = FALSE)
     } else {
       message(txt)
