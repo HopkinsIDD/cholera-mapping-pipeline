@@ -527,6 +527,9 @@ pull_taxonomy_data <- function(username, password, locations = NULL, time_left =
 #'   \item Arguments validated before connecting (ids, dates, bound order,
 #'     flags); argument errors have class \code{taxdat_arg_error}. An
 #'     unrecognised unified_dataset_behaviour now raises a warning.
+#'   \item Data access: new argument \code{public_only} (default FALSE) to
+#'     restrict the pull to public observation collections. Pulling private
+#'     sources (the default) raises a warning.
 #' }
 #' Unchanged: filters on time, uids, collection status and unified datasets,
 #' and their defaults. Observations without location_id are still excluded
@@ -556,6 +559,10 @@ pull_taxonomy_data <- function(username, password, locations = NULL, time_left =
 #' @param metadata if TRUE, adds the traceability column
 #'   \code{location_via_fallback} (TRUE when the location name could only be
 #'   resolved through observations.location_id). Default FALSE: not returned.
+#' @param public_only if TRUE, keeps only observations from public observation
+#'   collections (\code{observation_collections.is_public IS TRUE}); collections
+#'   whose is_public is NULL are treated as private and excluded. If FALSE
+#'   (default), private collections are pulled too and a warning is raised.
 #' @return An sf object, one row per observation; identifiers as text;
 #'   geometry in column \code{geojson}.
 #' @seealso \code{\link{pull_taxonomy_data}}
@@ -567,7 +574,8 @@ read_taxonomy_data_sql <- function(username, password, locations = NULL,
                                    unified_dataset_behaviour = "drop",
                                    host = "db.cholera-taxonomy.middle-distance.com",
                                    dbname = "CholeraTaxonomy_production",
-                                   metadata = FALSE) {
+                                   metadata = FALSE,
+                                   public_only = FALSE) {
 
   # ---- Argument checks (all done before opening any connection) -------------
   # Every argument error carries the class "taxdat_arg_error", so that callers
@@ -635,6 +643,13 @@ read_taxonomy_data_sql <- function(username, password, locations = NULL,
   }
   if (!is.logical(metadata) || length(metadata) != 1 || is.na(metadata)) {
     arg_error("metadata must be TRUE or FALSE.")
+  }
+  if (!is.logical(public_only) || length(public_only) != 1 || is.na(public_only)) {
+    arg_error("public_only must be TRUE or FALSE.")
+  }
+  if (!public_only) {
+    warning("Observations from private sources are pulled ",
+            "(public_only = FALSE). Handle the output as confidential.")
   }
 
   if (!(is.character(unified_dataset_behaviour) &&
@@ -708,7 +723,9 @@ read_taxonomy_data_sql <- function(username, password, locations = NULL,
       "((oc.unified IS NULL) OR (oc.unified != 't'))"
     } else if (identical(unified_dataset_behaviour, "keep")) {
       "((oc.unified IS NOT NULL) AND (oc.unified))"
-    }
+    },
+    # Data access: NULL is_public is treated as private (excluded)
+    if (isTRUE(public_only)) "oc.is_public IS TRUE"
   )
 
   # ---- Query ------------------------------------------------------------------
