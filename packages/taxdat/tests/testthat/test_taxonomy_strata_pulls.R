@@ -130,7 +130,8 @@ for (nm in names(.wrappers)) {
     expect_passes_validation(fn, include_geojson = TRUE)
     w <- .warnings_of(fn, unified_dataset_behaviour = "Drop")
     expect_true(any(grepl("unified-dataset filter is disabled", w)))
-    expect_length(.warnings_of(fn, unified_dataset_behaviour = "keep"), 0)
+    # public_only = TRUE: no private-source warning, so "keep" warns about nothing
+    expect_length(.warnings_of(fn, unified_dataset_behaviour = "keep", public_only = TRUE), 0)
   })
 
   test_that(paste0(nm, ": missing filters raise the documented warnings"), {
@@ -140,7 +141,20 @@ for (nm in names(.wrappers)) {
     expect_equal(sum(grepl("^No time filters", w)), 1)
     w <- .warnings_of(fn, uids = NULL)
     expect_true(any(grepl("^No uid filters", w)))
-    expect_length(.warnings_of(fn), 0)               # all filters given
+    expect_length(.warnings_of(fn, public_only = TRUE), 0)  # all filters, public data only
+  })
+
+  test_that(paste0(nm, ": public_only is validated and private pulls warn"), {
+    for (bad in list("yes", NA, c(TRUE, FALSE))) {
+      expect_arg_error(fn, public_only = bad, regexp = "public_only")
+    }
+    expect_passes_validation(fn, public_only = TRUE)
+    # Private sources are pulled by default and with public_only = FALSE: warning
+    private_warning <- "Observations from private sources are pulled"
+    expect_true(any(grepl(private_warning, .warnings_of(fn), fixed = TRUE)))
+    expect_true(any(grepl(private_warning, .warnings_of(fn, public_only = FALSE), fixed = TRUE)))
+    # Public data only: no warning
+    expect_false(any(grepl(private_warning, .warnings_of(fn, public_only = TRUE), fixed = TRUE)))
   })
 }
 
@@ -188,8 +202,8 @@ for (nm in names(.agg_wrappers)) {
     for (rule in c("reference", "max", "min", "sum")) {
       expect_true(any(grepl(msg, .warnings_of(fn, aggregate = FALSE, superseded_strata = rule))))
     }
-    expect_length(.warnings_of(fn, aggregate = FALSE), 0)
-    expect_length(.warnings_of(fn), 0)               # aggregate = TRUE defaults
+    expect_length(.warnings_of(fn, aggregate = FALSE, public_only = TRUE), 0)
+    expect_length(.warnings_of(fn, public_only = TRUE), 0)  # aggregate = TRUE defaults
   })
 }
 

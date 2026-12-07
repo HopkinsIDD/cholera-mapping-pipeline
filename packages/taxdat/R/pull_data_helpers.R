@@ -1241,7 +1241,8 @@ read_taxonomy_locationperiods_sql <- function(username, password, location_perio
                                       unified_dataset_behaviour, host,
                                       row_filter, label,
                                       include_geojson = FALSE,
-                                      dbname = "CholeraTaxonomy_production") {
+                                      dbname = "CholeraTaxonomy_production",
+                                      public_only = FALSE) {
 
   # ---- Argument checks (before any connection) ------------------------------
   # Same contract as read_taxonomy_data_sql: every argument error has class
@@ -1299,6 +1300,14 @@ read_taxonomy_locationperiods_sql <- function(username, password, location_perio
       is.na(include_geojson)) {
     .taxdat_arg_error("include_geojson must be TRUE or FALSE.")
   }
+  if (!is.logical(public_only) || length(public_only) != 1 || is.na(public_only)) {
+    .taxdat_arg_error("public_only must be TRUE or FALSE.")
+  }
+  # Same warning as read_taxonomy_data_sql: private sources pulled by default
+  if (!public_only) {
+    warning("Observations from private sources are pulled ",
+            "(public_only = FALSE). Handle the output as confidential.")
+  }
   if (!(is.character(unified_dataset_behaviour) &&
         length(unified_dataset_behaviour) == 1 &&
         unified_dataset_behaviour %in% c("drop", "keep"))) {
@@ -1353,7 +1362,9 @@ read_taxonomy_locationperiods_sql <- function(username, password, location_perio
       "((oc.unified IS NULL) OR (oc.unified != 't'))"
     } else if (identical(unified_dataset_behaviour, "keep")) {
       "((oc.unified IS NOT NULL) AND (oc.unified))"
-    }
+    },
+    # Data access: NULL is_public is treated as private (excluded)
+    if (isTRUE(public_only)) "oc.is_public IS TRUE"
   )
 
   # ---- Query ------------------------------------------------------------------
@@ -1527,6 +1538,11 @@ read_taxonomy_locationperiods_sql <- function(username, password, location_perio
 #'   when \code{aggregate = TRUE}.
 #' @param metadata passed to \code{marginalize_strata} (default FALSE). Only
 #'   used when \code{aggregate = TRUE}.
+#' @param public_only if TRUE, keeps only observations from public observation
+#'   collections (\code{observation_collections.is_public IS TRUE}); collections
+#'   whose is_public is NULL are treated as private and excluded. If FALSE
+#'   (default), private collections are pulled too and a warning is raised, as
+#'   in \code{read_taxonomy_data_sql}.
 #' @return A data.frame (one row per observation if \code{aggregate = FALSE},
 #'   one row per group otherwise); identifiers as text. With
 #'   \code{include_geojson = TRUE}, an sf object with geometry column
@@ -1588,7 +1604,8 @@ read_taxonomy_age_sql <- function(username, password, locations = NULL,
                                   drop_exact_duplicates = FALSE,
                                   superseded_strata = c("reference", "max", "min", "sum"),
                                   metadata = FALSE,
-                                  dbname = "CholeraTaxonomy_production") {
+                                  dbname = "CholeraTaxonomy_production",
+                                  public_only = FALSE) {
   # Validate aggregation arguments before any connection is opened
   na_counts <- match.arg(na_counts)
   superseded_strata <- .check_aggregation_args(
@@ -1602,7 +1619,8 @@ read_taxonomy_age_sql <- function(username, password, locations = NULL,
     row_filter = "s.age_l IS NOT NULL OR s.age_r IS NOT NULL OR s.age IS NOT NULL",
     label      = "age",
     include_geojson = include_geojson,
-    dbname = dbname
+    dbname = dbname,
+    public_only = public_only
   )
   if (!aggregate) return(df)
 
@@ -1627,7 +1645,8 @@ read_taxonomy_sex_sql <- function(username, password, locations = NULL,
                                   drop_exact_duplicates = FALSE,
                                   superseded_strata = c("reference", "max", "min", "sum"),
                                   metadata = FALSE,
-                                  dbname = "CholeraTaxonomy_production") {
+                                  dbname = "CholeraTaxonomy_production",
+                                  public_only = FALSE) {
   # Validate aggregation arguments before any connection is opened
   na_counts <- match.arg(na_counts)
   superseded_strata <- .check_aggregation_args(
@@ -1641,7 +1660,8 @@ read_taxonomy_sex_sql <- function(username, password, locations = NULL,
     row_filter = "s.sex_raw IS NOT NULL",
     label      = "sex",
     include_geojson = include_geojson,
-    dbname = dbname
+    dbname = dbname,
+    public_only = public_only
   )
   if (!aggregate) return(df)
 
@@ -2128,7 +2148,8 @@ read_taxonomy_age_sex_sql <- function(username, password, locations = NULL,
                                       unified_dataset_behaviour = "drop",
                                       host = "db.cholera-taxonomy.middle-distance.com",
                                       include_geojson = FALSE,
-                                      dbname = "CholeraTaxonomy_production") {
+                                      dbname = "CholeraTaxonomy_production",
+                                      public_only = FALSE) {
   .read_taxonomy_strata_sql(
     username, password, locations, time_left, time_right, uids,
     discard_incomplete_observation_collections, unified_dataset_behaviour, host,
@@ -2137,6 +2158,7 @@ read_taxonomy_age_sex_sql <- function(username, password, locations = NULL,
                        "AND s.sex_raw IS NOT NULL"),
     label      = "age and sex",
     include_geojson = include_geojson,
-    dbname = dbname
+    dbname = dbname,
+    public_only = public_only
   )
 }
