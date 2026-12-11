@@ -704,8 +704,9 @@ get_all_config_options <- function() {
     drop_low_pop_lps = as.function(check_drop_low_pop_lps),
     drop_low_pop_lps_thresh = as.function(check_drop_low_pop_lps_thresh),
     stan = c("ncores", "model", "genquant", "iter_warmup", "iter_sampling", "recompile"),
-    scaling = c("severity_u5", "severity_o5", "reporting_ratio", "age_model_iter_warmup", "age_model_iter_sampling",
-               "age_model_chains", "age_model_parallel_chains", "age_model_adapt_delta", "age_model_seed"),
+    scaling = c("severity_u5", "severity_o5", "reporting_scenario", "reporting_primary", "reporting_low",
+                "reporting_high", "pairing_mode", "pairwise_n_draws", "pairwise_max_pairs", "pairwise_max_rows",
+                "positivity_fallback", "cfr_fallback", "facility_prop_fallback"),
     file_names = list(
       output_directory = "output_directory",
       data = "observations_filename",
@@ -765,7 +766,7 @@ check_update_config <- function(cholera_directory, config_fname, covariate_list_
     updated_scaling_parameters[[x]]
   })
   names(config_file$scaling) <- scaling_params
-  
+
   ### The general check
   for (nm in names(check_list)) {
     if (nm == "covariate_choices") {

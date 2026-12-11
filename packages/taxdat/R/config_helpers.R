@@ -1,22 +1,32 @@
 
-#' @title Get scaling (case burden adjustment) parameters
+#' @title Get scaling parameters
 #' @description Merge user-specified scaling parameters with defaults, the
-#' same way get_stan_parameters() does for stan:. severity_u5/severity_o5
-#' have no default (NULL) and need to be user-specified.
+#' same way get_stan_parameters() does for stan:. These are the run settings of the
+#' single scaling chain (steps 01-06); the Bayesian model settings live in the separate
+#' bayesian_models_config.yml (see get_bayesian_models_config()). Reporting scenarios:
+#' reporting_scenario picks primary (0.15), low (0.05) or high (0.25); one scenario
+#' per run. Severity defaults are 0.12 (under 5) and 0.18 (5 and over). The
+#' pairwise defaults and the three fallback rules for countries without data are [TBD]
+#' placeholders. Key names use letters and underscores only, because
+#' automate_mapping_config() finds the keys with a regex.
 #' @param input_list a list (typically config appended with config$scaling)
 #' @return list of scaling parameters with defaults filled in
 #' @export
 get_scaling_parameters <- function(input_list) {
   defaults <- list(
-    severity_u5 = NULL,
-    severity_o5 = NULL,
-    reporting_ratio = NULL,
-    age_model_iter_warmup = 1000,
-    age_model_iter_sampling = 1000,
-    age_model_chains = 4,
-    age_model_parallel_chains = 4,
-    age_model_adapt_delta = 0.95,
-    age_model_seed = 123
+    severity_u5 = 0.12,
+    severity_o5 = 0.18,
+    reporting_scenario = "primary",
+    reporting_primary = 0.15,
+    reporting_low = 0.05,
+    reporting_high = 0.25,
+    pairing_mode = "index",
+    pairwise_n_draws = 100,
+    pairwise_max_pairs = 1000,
+    pairwise_max_rows = 50000000,
+    positivity_fallback = "global_with_sigma",
+    cfr_fallback = "new_country",
+    facility_prop_fallback = "region"
   )
   utils::modifyList(defaults, input_list[names(input_list) %in% names(defaults)])
 }
@@ -71,15 +81,19 @@ automate_mapping_config <- function(cholera_directory, p, OC_list = NULL, covari
     "  iter_sampling: ", ifelse(unspecified_parameter_check(p$iter_sampling), "", p$iter_sampling), "\n",
     "  recompile: ", ifelse(unspecified_parameter_check(p$recompile), "", p$recompile), "\n",
     "scaling:\n",
-    "  severity_u5: ", ifelse(unspecified_parameter_check(p$severity_u5), stop("Parameter severity_u5 should be specified"), p$severity_u5), "\n",
-    "  severity_o5: ", ifelse(unspecified_parameter_check(p$severity_o5), stop("Parameter severity_o5 should be specified"), p$severity_o5), "\n",
-    "  reporting_ratio: ", ifelse(unspecified_parameter_check(p$reporting_ratio), stop("Parameter reporting_ratio should be specified"), p$reporting_ratio), "\n",
-    "  age_model_iter_warmup: ", ifelse(unspecified_parameter_check(p$age_model_iter_warmup), "", p$age_model_iter_warmup), "\n",
-    "  age_model_iter_sampling: ", ifelse(unspecified_parameter_check(p$age_model_iter_sampling), "", p$age_model_iter_sampling), "\n",
-    "  age_model_chains: ", ifelse(unspecified_parameter_check(p$age_model_chains), "", p$age_model_chains), "\n",
-    "  age_model_parallel_chains: ", ifelse(unspecified_parameter_check(p$age_model_parallel_chains), "", p$age_model_parallel_chains), "\n",
-    "  age_model_adapt_delta: ", ifelse(unspecified_parameter_check(p$age_model_adapt_delta), "", p$age_model_adapt_delta), "\n",
-    "  age_model_seed: ", ifelse(unspecified_parameter_check(p$age_model_seed), "", p$age_model_seed), "\n",
+    "  severity_u5: ", ifelse(unspecified_parameter_check(p$severity_u5), "", p$severity_u5), "\n",
+    "  severity_o5: ", ifelse(unspecified_parameter_check(p$severity_o5), "", p$severity_o5), "\n",
+    "  reporting_scenario: ", ifelse(unspecified_parameter_check(p$reporting_scenario), "", p$reporting_scenario), "\n",
+    "  reporting_primary: ", ifelse(unspecified_parameter_check(p$reporting_primary), "", p$reporting_primary), "\n",
+    "  reporting_low: ", ifelse(unspecified_parameter_check(p$reporting_low), "", p$reporting_low), "\n",
+    "  reporting_high: ", ifelse(unspecified_parameter_check(p$reporting_high), "", p$reporting_high), "\n",
+    "  pairing_mode: ", ifelse(unspecified_parameter_check(p$pairing_mode), "", p$pairing_mode), "\n",
+    "  pairwise_n_draws: ", ifelse(unspecified_parameter_check(p$pairwise_n_draws), "", p$pairwise_n_draws), "\n",
+    "  pairwise_max_pairs: ", ifelse(unspecified_parameter_check(p$pairwise_max_pairs), "", p$pairwise_max_pairs), "\n",
+    "  pairwise_max_rows: ", ifelse(unspecified_parameter_check(p$pairwise_max_rows), "", p$pairwise_max_rows), "\n",
+    "  positivity_fallback: ", ifelse(unspecified_parameter_check(p$positivity_fallback), "", p$positivity_fallback), "\n",
+    "  cfr_fallback: ", ifelse(unspecified_parameter_check(p$cfr_fallback), "", p$cfr_fallback), "\n",
+    "  facility_prop_fallback: ", ifelse(unspecified_parameter_check(p$facility_prop_fallback), "", p$facility_prop_fallback), "\n",
     "file_names:\n",
     { if(unspecified_parameter_check(p$output_directory)) ""
       else paste0("  output_directory: ", p$output_directory, "\n") },
