@@ -584,6 +584,9 @@ for(t_idx in 1:length(all_test_idx)){
     source(paste(cholera_directory,'Analysis','R','run_stan_genquant.R',sep='/'))
     recompile <- FALSE
   }
+  
+  ## scaling pipeline
+  source(file.path(cholera_directory, "Analysis/R/run_scaling.R"))
 
   if (!as.logical(Sys.getenv("CHOLERA_ON_MARCC",FALSE))) {
     taxdat::clean_all_tmp(dbuser = dbuser, config = config)
