@@ -1,19 +1,24 @@
 # fit_cholera_age_model.R
 #
 # Standalone, non-interactive fit of the case age-distribution model used by
-# the case burden adjustment (postprocess_results.R, section K). Extracted
+# the case scaling (run_scaling.R (step 7 of set_parameters.R), step 02). Extracted
 # from cholera_age_model_fits.qmd, which fits and compares eight model
 # variants for exploration -- this script fits only the one that was kept,
-# cad_model4_country_random_endemicity_random.stan ("Country (random) +
-# Endemicity (random)"), and writes exactly what the pipeline needs into
+# cad_model2_country_random_endemicity_fixed.stan ("Country (random) +
+# Endemicity (fixed)"), and writes exactly what the pipeline needs into
 # scaling_input_dir:
-#   - fit_cad_model4_country_random_endemicity_random.rds  (the saved fit)
-#   - country_lookup.csv     (country, region, country_id, region_id)
+#   - fit_cad_model2_country_random_endemicity_fixed.rds  (the saved fit; all
+#     draws of pbar and gamma0 are kept -- the step 04 summaries are computed
+#     from them)
+#   - country_lookup.csv     (country, region, country_id, endemic, region_id)
 #   - country_id_vec.csv     (country_id per age-model row, for averaging
 #                             a country's own draws across its years)
 #
-# Run this before postprocess_results.R, any time the underlying age data
-# or model changes. Not part of run_all()'s per-country-config loop -- this
+# Data: WHO annual under-5 / 5+ cases, 2021-2024. The endemic flag is one label
+# per country (cases reported in 3+ of the modelling years).
+#
+# Run this first (fit_all_scaling_models.R does so), any time the underlying age
+# data or model changes. Not part of run_all()'s per-country-config loop -- this
 # is a single global model, fit once, not per country.
 
 library(dplyr)
@@ -27,21 +32,25 @@ library(countrycode)
 
 opt_list <- list(
   make_option(c("-a", "--age_csv_path"), type = "character",
-              default = "./Analysis/outputs/cholera_age_data.csv",
-              help = "Country-year age-split case counts (see cholera_age_distribution.qmd)"),
+              default = NULL,
+              help = "Country-year age-split case counts (default: input_dir/cholera_age_data.csv)"),
   make_option(c("-t", "--totals_csv_path"), type = "character",
-              default = "./Analysis/outputs/cholera_totals_2016_2020.csv",
-              help = "Optional 2016-2020 totals, for the 5-year endemicity lookback"),
+              default = NULL,
+              help = "Table 1 totals (default: input_dir/cholera_totals.csv)"),
+  make_option(c("-n", "--no_split_csv_path"), type = "character", default = NULL,
+              help = "Optional country-years with cases but no age split (country, year)"),
+  make_option(c("--year_from"), type = "integer", default = 2021,
+              help = "First modelling year"),
+  make_option(c("--year_to"), type = "integer", default = 2024,
+              help = "Last modelling year"),
   make_option(c("-s", "--stan_dir"), type = "character",
               default = "./Analysis/Stan/", help = "Directory containing the .stan model files"),
   make_option(c("-o", "--scaling_input_dir"), type = "character",
               default = "./Analysis/scaling_input/",
-              help = "Output directory (shared with postprocess_results.R)"),
-  make_option(c("-g", "--config"), type = "character", default = NULL,
-              help = paste("Path to any one country's config yml (its scaling: section is",
-                           "identical across countries by construction -- see",
-                           "write_batch_mapping_config_general.R). Sampling settings below are",
-                           "used only as fallback defaults if this is not given.")),
+              help = "Output directory (shared with run_scaling.R (step 7 of set_parameters.R))"),
+  make_option(c("-g", "--models_config"), type = "character",
+              default = "./scaling_test/bayesian_models_config.yml",
+              help = "bayesian_models_config.yml: paths, sampler and age settings (defaults used if the file is missing)"),
   make_option(c("-r", "--refit"), type = "logical", default = FALSE,
               help = "Re-fit even if a cached fit .rds already exists"),
   make_option(c("--chains"), type = "integer", default = 4),
@@ -53,34 +62,17 @@ opt_list <- list(
 )
 opt <- parse_args(OptionParser(option_list = opt_list))
 
+# Paths, sampler settings, years and csv paths come from the Bayesian models config (age:
+# section); a value there replaces the command-line default
+opt <- taxdat::apply_models_config(opt, "age", opt$models_config)
+opt$age_csv_path <- opt$age_csv_path %||% file.path(opt$input_dir, "cholera_age_data.csv")
+opt$totals_csv_path <- opt$totals_csv_path %||% file.path(opt$input_dir, "cholera_totals.csv")
+
 if (!dir.exists(opt$scaling_input_dir)) {
   dir.create(opt$scaling_input_dir, recursive = TRUE)
 }
 
-# Sampling settings: config$scaling (a country config's scaling: section)
-# takes precedence over the CLI defaults above when --config is given, so a
-# single source of truth (the config yml) drives both the age model fit and
-# the case burden adjustment downstream in postprocess_results.R.
-if (!is.null(opt$config)) {
-  cfg <- yaml::read_yaml(opt$config)
-  scaling_cfg <- cfg$scaling
-  if (is.null(scaling_cfg)) {
-    stop("--config was given but that config has no scaling: section -- ",
-         "regenerate it with write_batch_mapping_config_general.R after adding ",
-         "severity_u5/severity_o5/age_model_* to params_df.")
-  }
-  opt$chains          <- scaling_cfg$age_model_chains          %||% opt$chains
-  opt$parallel_chains <- scaling_cfg$age_model_parallel_chains %||% opt$parallel_chains
-  opt$iter_warmup      <- scaling_cfg$age_model_iter_warmup     %||% opt$iter_warmup
-  opt$iter_sampling     <- scaling_cfg$age_model_iter_sampling    %||% opt$iter_sampling
-  opt$adapt_delta      <- scaling_cfg$age_model_adapt_delta     %||% opt$adapt_delta
-  opt$seed             <- scaling_cfg$age_model_seed            %||% opt$seed
-} else {
-  message("--config not given -- using this script's own CLI defaults/flags for sampling settings, ",
-          "not a config yml's scaling: section.")
-}
-
-model_name <- "cad_model4_country_random_endemicity_random"
+model_name <- "cad_model2_country_random_endemicity_fixed"
 stan_file <- file.path(opt$stan_dir, paste0(model_name, ".stan"))
 fit_rds_path <- file.path(opt$scaling_input_dir, paste0("fit_", model_name, ".rds"))
 
@@ -100,7 +92,7 @@ if (!file.exists(opt$age_csv_path)) {
 #' to_iso3
 #' Convert a country-name column to ISO3, reporting (not silently dropping)
 #' anything that fails to match -- every downstream join in this pipeline
-#' (severity, p_u5, case draws in postprocess_results.R section K) keys on
+#' (severity, p_u5, case draws in run_scaling.R (step 7 of set_parameters.R)) keys on
 #' ISO3 codes like "BDI" (from get_country_from_string() on genquant
 #' filenames), not full country names, so an unconverted "Burundi" would
 #' never match and would silently fall through to the no-data fallback
@@ -164,57 +156,55 @@ cholera_age <- read_csv(
 message(dplyr::n_distinct(cholera_age$country), " distinct countries in ", opt$age_csv_path,
         " after ISO3 conversion: ", paste(sort(unique(cholera_age$country)), collapse = ", "))
 
-# Endemicity classification (5-year lookback) ----------------------------
+# Endemicity classification (one label per country) ---------------------
+# A country is endemic (1) if it reported cases in 3 or more of the modelling
+# years (year_from-year_to, default 2021-2024), else epidemic (0). The label is
+# per country, not per country-year, so every row of a country gets the same
+# flag and the Stan files need no change. A country-year counts as "reported"
+# if it appears in (a) the age-split data, (b) the Table 1 totals file, or
+# (c) the optional list of country-years with cases but no age split.
 
-have_totals <- file.exists(opt$totals_csv_path)
+model_years <- opt$year_from:opt$year_to
 
-presence_2021_2023 <- cholera_age %>%
+cholera_age <- cholera_age %>% filter(year %in% model_years)
+
+presence_age_split <- cholera_age %>%
   distinct(country, year) %>%
-  filter(year %in% 2021:2023) %>%
-  transmute(country, year, reported = TRUE)
+  transmute(country, year)
 
-if (have_totals) {
-  presence_2016_2020 <- read_csv(
-    opt$totals_csv_path,
-    col_types = cols(year = col_integer(), country = col_character(), total_cases = col_integer())
-  ) %>%
-    mutate(country = to_iso3(country, opt$totals_csv_path)) %>%
-    filter(!is.na(country)) %>%
-    transmute(country, year, reported = TRUE)
-  presence_history <- bind_rows(presence_2016_2020, presence_2021_2023)
-} else {
-  warning(
-    "`", opt$totals_csv_path, "` not found -- proceeding with only 2021-2023 ",
-    "reporting history. See cholera_age_distribution.qmd for what this file adds."
-  )
-  presence_history <- presence_2021_2023
+read_presence <- function(path, label) {
+  if (is.null(path) || is.na(path) || !nzchar(path) || !file.exists(path)) {
+    warning("`", path, "` (", label, ") not found -- not used for the endemic flag.")
+    return(tibble(country = character(0), year = integer(0)))
+  }
+  read_csv(path, col_types = cols(year = col_integer(), country = col_character(),
+                                  .default = col_guess())) %>%
+    mutate(country = to_iso3(country, path)) %>%
+    filter(!is.na(country), year %in% model_years) %>%
+    { if ("total_cases" %in% names(.)) filter(., is.na(total_cases) | total_cases > 0) else . } %>%
+    distinct(country, year)
 }
 
-target_years <- 2021:2024
+presence_totals <- read_presence(opt$totals_csv_path, "Table 1 totals")
+presence_no_split <- read_presence(opt$no_split_csv_path, "country-years with no age split")
+
+presence_history <- bind_rows(presence_age_split, presence_totals, presence_no_split) %>%
+  distinct(country, year)
+
 countries_with_data <- sort(unique(cholera_age$country))
 
-endemicity <- expand_grid(country = countries_with_data, target_year = target_years) %>%
-  mutate(window_start = target_year - 5L, window_end = target_year - 1L) %>%
-  rowwise() %>%
-  mutate(
-    n_years_reported = sum(
-      presence_history$country == country &
-        presence_history$year >= window_start &
-        presence_history$year <= window_end
-    )
-  ) %>%
-  ungroup() %>%
-  mutate(endemic = as.integer(n_years_reported >= 3))
+endemicity <- tibble(country = countries_with_data) %>%
+  left_join(count(presence_history, country, name = "n_years_reported"), by = "country") %>%
+  mutate(n_years_reported = coalesce(n_years_reported, 0L),
+         endemic = as.integer(n_years_reported >= 3))
+
+message("Endemic countries (reported in 3+ of ", min(model_years), "-", max(model_years), "): ",
+        sum(endemicity$endemic), " of ", nrow(endemicity))
 
 # Country / region indices ------------------------------------------------
 
 model_data <- cholera_age %>%
-  inner_join(endemicity, by = c("country", "year" = "target_year"))
-
-n_dropped <- nrow(cholera_age) - nrow(model_data)
-if (n_dropped > 0) {
-  message(n_dropped, " row(s) had no matching endemicity classification and were dropped.")
-}
+  left_join(endemicity, by = "country")
 
 country_lookup <- model_data %>%
   count(country, region) %>%
@@ -223,7 +213,8 @@ country_lookup <- model_data %>%
   ungroup() %>%
   arrange(country) %>%
   mutate(country_id = row_number()) %>%
-  select(country, region, country_id)
+  left_join(endemicity %>% select(country, endemic), by = "country") %>%
+  select(country, region, country_id, endemic)
 
 region_lookup <- country_lookup %>%
   distinct(region) %>%
