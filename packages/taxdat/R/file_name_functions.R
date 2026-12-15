@@ -39,7 +39,8 @@ make_output_directory_name <- function(cholera_directory,
 
 #' @title Make short filename
 #' @name make_short_filename
-#' @description Make string for short file names for all kinds of data files 
+#' @description Make string for short file names for all kinds of data files. The hash
+#' covers the whole config except its scaling: block.
 #'
 #' @param config the imported config file 
 #' @param suffix the end of the file name
@@ -49,6 +50,10 @@ make_output_directory_name <- function(cholera_directory,
 make_short_filename <- function(config, 
                                 suffix){
   
+  # The scaling: block is left out of the hash: it only changes the scaling step (run after
+  # genquant), so changing e.g. reporting_scenario must not change the mapping file names and
+  # rerun the mapping model. Configs without a scaling: block keep exactly the same hash.
+  config$scaling <- NULL
   config_hash <- digest::digest(config, algo="md5")
   filename <- paste0(paste(config$countries_name, config$start_time, config$end_time, config$name, config_hash, sep = "_"), suffix)
   return(filename)
