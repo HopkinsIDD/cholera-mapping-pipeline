@@ -73,35 +73,99 @@ lineage_col_names <- function(df) {
 #' By draw index: n_draws is the number of case draws, so every input can be
 #' joined on .draw. Pairwise: n_draws is the pairwise_n_draws setting, which
 #' thins each input to a manageable number of draws before the combinations
-#' are built (see make_pair_table()). Works for country-level draws (grouped by
-#' country, e.g. p_u5) and for draws with no country column. Sampling is with
-#' replacement only when the source has fewer draws than n_draws.
+#' are built (see make_pair_table()). Sampling is with replacement only when the
+#' source has fewer draws than n_draws.
+#'
+#' Country-level draws (with a country column, e.g. p_u5) come from one model
+#' fitted to all countries, so posterior draw k of every country shares the same
+#' global parameters. The posterior draw ids are therefore sampled ONCE and the
+#' same ids are used for every country: new draw j of every country is the same
+#' posterior draw. This keeps the correlation between countries, so totals summed
+#' across countries have the right uncertainty. Ids are sampled from the draw ids
+#' held by the most countries; a country that is missing some of them (e.g. a
+#' fallback table with other ids), or that has more than one row per draw, is
+#' resampled on its own, with a message.
 #'
 #' @param draws_df a tibble with a .draw column (and, optionally, a country column)
 #' @param n_draws number of draws to resample to
 #' @param keep_source if TRUE, the original .draw is kept in .src_draw, so the
 #' lineage columns of a pairwise run point to a row of the input's own draw table
+#' @param seed optional seed for this input. When given, the sampled ids depend
+#' only on the seed and the draw ids of the input (not on the order of the calls
+#' or on other random numbers), so every config picks the same posterior draws.
+#' The global random state is restored afterwards.
 #'
 #' @return draws_df resampled to n_draws rows (per country, if a country
 #' column is present), with .draw re-indexed 1:n_draws
 #' @export
-align_draws_to_reference <- function(draws_df, n_draws, keep_source = FALSE) {
+align_draws_to_reference <- function(draws_df, n_draws, keep_source = FALSE, seed = NULL) {
+
+  if (!is.null(seed)) {
+    had_seed <- exists(".Random.seed", envir = globalenv(), inherits = FALSE)
+    if (had_seed) old_seed <- get(".Random.seed", envir = globalenv())
+    on.exit(if (had_seed) assign(".Random.seed", old_seed, envir = globalenv())
+            else rm(".Random.seed", envir = globalenv()), add = TRUE)
+    set.seed(seed)
+  }
 
   if (keep_source) {
     draws_df <- dplyr::mutate(draws_df, .src_draw = .draw)
   }
 
-  if ("country" %in% names(draws_df)) {
-    draws_df %>%
-      dplyr::group_by(country) %>%
-      dplyr::group_modify(~ dplyr::slice_sample(.x, n = n_draws, replace = nrow(.x) < n_draws)) %>%
-      dplyr::mutate(.draw = dplyr::row_number()) %>%
-      dplyr::ungroup()
-  } else {
-    draws_df %>%
-      dplyr::slice_sample(n = n_draws, replace = nrow(draws_df) < n_draws) %>%
-      dplyr::mutate(.draw = dplyr::row_number())
+  # posterior draw ids to use, in order: new draw j = posterior draw pick[j]
+  pick_ids <- function(ids) {
+    ids <- sort(unique(ids))
+    ids[sample.int(length(ids), n_draws, replace = length(ids) < n_draws)]
   }
+  # rows of df for the picked ids, re-indexed .draw = 1:n_draws (a picked id can repeat)
+  take_ids <- function(df, pick) {
+    map <- tibble::tibble(.new_draw = seq_along(pick), .draw = pick)
+    dplyr::inner_join(df, map, by = ".draw", relationship = "many-to-many") %>%
+      dplyr::mutate(.draw = .new_draw) %>%
+      dplyr::select(-.new_draw)
+  }
+
+  if (!"country" %in% names(draws_df)) {
+    if (anyDuplicated(draws_df$.draw)) {   # more than one row per draw: sample rows, as before
+      return(draws_df %>%
+               dplyr::slice_sample(n = n_draws, replace = nrow(draws_df) < n_draws) %>%
+               dplyr::mutate(.draw = dplyr::row_number()))
+    }
+    return(take_ids(draws_df, pick_ids(draws_df$.draw)) %>% dplyr::arrange(.draw))
+  }
+
+  # A country can be linked only if it has one row per draw
+  by_country <- split(draws_df, as.character(draws_df$country))   # character: no empty factor levels
+  one_row <- vapply(by_country, function(d) !anyDuplicated(d$.draw), logical(1))
+  # Reference id set: the set of draw ids held by the most countries (fallback tables with other
+  # ids then do not break the link for everyone); linked = countries that have all those ids
+  id_sets <- lapply(by_country[one_row], function(d) sort(unique(d$.draw)))
+  linked <- character(0)
+  common <- integer(0)
+  if (length(id_sets) > 0) {
+    keys <- vapply(id_sets, function(x) paste(x, collapse = ","), character(1))
+    common <- id_sets[[match(names(sort(table(keys), decreasing = TRUE))[1], keys)]]
+    linked <- names(id_sets)[vapply(id_sets, function(x) all(common %in% x), logical(1))]
+  }
+
+  pick <- if (length(linked) > 0) pick_ids(common) else integer(0)
+  unlinked <- setdiff(names(by_country), linked)
+  if (length(unlinked) > 0) {
+    message("align_draws_to_reference(): resampled on their own (draw ids not shared with the ",
+            "other countries): ", paste(unlinked, collapse = ", "))
+  }
+
+  out_linked <- if (length(linked) > 0) {
+    take_ids(dplyr::filter(draws_df, as.character(country) %in% linked), pick)
+  } else NULL
+  out_unlinked <- purrr::map_dfr(unlinked, function(cty) {
+    by_country[[cty]] %>%
+      dplyr::slice_sample(n = n_draws, replace = nrow(by_country[[cty]]) < n_draws) %>%
+      dplyr::mutate(.draw = dplyr::row_number())
+  })
+
+  dplyr::bind_rows(out_linked, out_unlinked) %>%
+    dplyr::arrange(country, .draw)
 }
 
 #' make_pair_table

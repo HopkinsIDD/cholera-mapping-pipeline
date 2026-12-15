@@ -74,12 +74,17 @@ sid <- scaling_input_dir
 # pairwise_n_draws draws and keeps the original draw id in .src_draw for the lineage columns.
 # The case draws are never thinned here (their number is set by case_filter_draws).
 n_input_draws <- if (pairwise) pairing$n_draws else n_draws
-align_input <- function(df) align_draws_to_reference(df, n_input_draws, keep_source = pairwise)
+# The same posterior draw ids are used for every country (see align_draws_to_reference()).
+# Each input has its own fixed seed (scaling_seed + offset), so every config picks the same
+# posterior draws for that input, and different inputs are sampled independently.
+align_input <- function(df, seed_offset) {
+  align_draws_to_reference(df, n_input_draws, keep_source = pairwise, seed = scaling_seed + seed_offset)
+}
 
 # Step 03 input: care-seeking posteriors (Wiens et al. 2025), global, no country column
 care_seek <- read_careseeking_draws(sid)
-care_seek_mild <- align_input(care_seek$mild)
-care_seek_severe <- align_input(care_seek$severe)
+care_seek_mild <- align_input(care_seek$mild, 1)
+care_seek_severe <- align_input(care_seek$severe, 2)
 
 # Step 02 input: country p_u5 draws (Model 2); fallback for countries without age data is
 # the epidemic class, no country term
@@ -91,7 +96,7 @@ p_u5_draws <- dplyr::bind_rows(
     postprocess_country_p_u5(sid, country_lookup, country_id_vec = country_id_vec),
     postprocess_country_p_u5_fallback(sid, missing_age_countries)
   ) %>%
-  align_input()
+  align_input(3)
 
 # Step 04 input: country test-positivity draws (new model); fallback for countries without
 # testing data [TBD]
@@ -107,7 +112,7 @@ prop_conf_draws <- dplyr::bind_rows(
                                                  positivity_settings$test_type,
                                                  positivity_settings$fallback)
   ) %>%
-  align_input()
+  align_input(4)
 
 # Step 01: divide reported cases by the proportion reported -> med_sCh. One global
 # scalar, so every row (country, admin unit, draw) is divided by the same value
@@ -156,7 +161,7 @@ cfr_draws <- dplyr::bind_rows(
     postprocess_country_cfr(sid, death_cfg$cfr_model_id),
     postprocess_country_cfr_fallback(sid, missing_cfr_countries, death_cfg$cfr_fallback)
   ) %>%
-  align_input()
+  align_input(5)
 
 # Step 06 input: country proportion of deaths in a facility (mu_bar, model 5); fallback for
 # countries without records: a new country effect (plus the WHO region effect)
@@ -178,7 +183,7 @@ facility_prop_draws <- dplyr::bind_rows(
                                                death_cfg$facility_model_id,
                                                death_cfg$facility_prop_fallback)
   ) %>%
-  align_input()
+  align_input(6)
 
 # Step 05: facility deaths = med_severe x CFR. med_severe (step 02) is used, not all_cCh and
 # not the step 03 severe output: step 03 also includes community cases, so a facility CFR
