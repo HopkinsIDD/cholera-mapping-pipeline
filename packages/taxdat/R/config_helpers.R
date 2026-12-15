@@ -5,17 +5,17 @@
 #' single scaling chain (steps 01-06); the Bayesian model settings live in the separate
 #' bayesian_models_config.yml (see get_bayesian_models_config()). Reporting scenarios:
 #' reporting_scenario picks primary (0.15), low (0.05) or high (0.25); one scenario
-#' per run. Severity defaults are 0.12 (under 5) and 0.18 (5 and over). The
+#' per run. Severity defaults are 0.122 (under 5) and 0.183 (5 and over), from the Yemen outbreak (Camacho et al. 2018). The
 #' pairwise defaults and the three fallback rules for countries without data are [TBD]
-#' placeholders. Key names use letters and underscores only, because
-#' automate_mapping_config() finds the keys with a regex.
+#' placeholders. Key names are letters, digits and underscores, starting with a
+#' letter, because automate_mapping_config() finds the keys with a regex.
 #' @param input_list a list (typically config appended with config$scaling)
 #' @return list of scaling parameters with defaults filled in
 #' @export
 get_scaling_parameters <- function(input_list) {
   defaults <- list(
-    severity_u5 = 0.12,
-    severity_o5 = 0.18,
+    severity_u5 = 0.122,
+    severity_o5 = 0.183,
     reporting_scenario = "primary",
     reporting_primary = 0.15,
     reporting_low = 0.05,
@@ -56,7 +56,9 @@ automate_mapping_config <- function(cholera_directory, p, OC_list = NULL, covari
   start = match("  non_loop_part <- paste0(", readLines(this_script_path))
   end = match("  ) #the end of non_loop_part", readLines(this_script_path))
   file.lines <- scan(this_script_path, what=character(), skip=start-1, nlines=end-start+1, sep='\n')
-  non_loop_list <- stringr::str_replace_all(unlist(stringr::str_extract_all(file.lines, "[[A-Za-z]+[_]+]*[A-Za-z]+:")), ":", "")
+  # Key names may contain digits (e.g. severity_u5): without them in the pattern such keys were
+  # also written as stray top-level lines
+  non_loop_list <- stringr::str_replace_all(unlist(stringr::str_extract_all(file.lines, "[A-Za-z][A-Za-z0-9_]*:")), ":", "")
   loopable_list <- names(p)[!names(p) %in% non_loop_list]
 
   non_loop_part <- paste0(
@@ -90,7 +92,7 @@ automate_mapping_config <- function(cholera_directory, p, OC_list = NULL, covari
     "  pairing_mode: ", ifelse(unspecified_parameter_check(p$pairing_mode), "", p$pairing_mode), "\n",
     "  pairwise_n_draws: ", ifelse(unspecified_parameter_check(p$pairwise_n_draws), "", p$pairwise_n_draws), "\n",
     "  pairwise_max_pairs: ", ifelse(unspecified_parameter_check(p$pairwise_max_pairs), "", p$pairwise_max_pairs), "\n",
-    "  pairwise_max_rows: ", ifelse(unspecified_parameter_check(p$pairwise_max_rows), "", p$pairwise_max_rows), "\n",
+    "  pairwise_max_rows: ", ifelse(unspecified_parameter_check(p$pairwise_max_rows), "", format(as.numeric(p$pairwise_max_rows), scientific = FALSE)), "\n",
     "  positivity_fallback: ", ifelse(unspecified_parameter_check(p$positivity_fallback), "", p$positivity_fallback), "\n",
     "  cfr_fallback: ", ifelse(unspecified_parameter_check(p$cfr_fallback), "", p$cfr_fallback), "\n",
     "  facility_prop_fallback: ", ifelse(unspecified_parameter_check(p$facility_prop_fallback), "", p$facility_prop_fallback), "\n",

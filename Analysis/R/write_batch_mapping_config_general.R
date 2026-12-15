@@ -54,15 +54,22 @@ params_df <- data.frame(
     taxonomy = '',
     summary_admin_levels = '[0,1,2]',
     adjust_pop_UN = TRUE,
-    severity_u5 = 0.122, # scenario value:proportion of under-5 cases that are moderate-to-severe 
-    severity_o5 = 0.183, # scenario value: proportion of 5-and-over cases that are moderate-to-severe
-    reporting_ratio = 0.81, # scenario value: ratio of reported sCh to all medically-attended sCh (single global scalar)
-    age_model_iter_warmup = 1000,
-    age_model_iter_sampling = 1000,
-    age_model_chains = 4,
-    age_model_parallel_chains = 4,
-    age_model_adapt_delta = 0.95,
-    age_model_seed = 123,
+    # ---- Scaling (step 7 of set_parameters.R, written to the config's scaling: block) ----
+    # The Bayesian model settings (age, positivity, CFR, facility models) are not set here:
+    # they live in bayesian_models_config.yml.
+    severity_u5 = 0.122,                # proportion of under-5 cases that are moderate-to-severe (Yemen outbreak, Camacho et al. 2018)
+    severity_o5 = 0.183,                # proportion of 5-and-over cases that are moderate-to-severe (Yemen outbreak, Camacho et al. 2018)
+    reporting_scenario = 'primary',     # one scenario per run: primary, low or high
+    reporting_primary = 0.15,           # proportion of medically attended sCh that is reported, per scenario
+    reporting_low = 0.05,
+    reporting_high = 0.25,
+    pairing_mode = 'index',             # index (match draws by id) or pairwise
+    pairwise_n_draws = 100,             # pairwise only: draws kept per input (case draws are never thinned)
+    pairwise_max_pairs = 1000,          # pairwise only: cap on combined draws per step
+    pairwise_max_rows = 50000000,       # pairwise only: guard on table size
+    positivity_fallback = 'global_with_sigma',  # countries without positivity data [TBD]
+    cfr_fallback = 'new_country',               # countries without CFR data [TBD]
+    facility_prop_fallback = 'region',          # countries without facility-death data [TBD]
     obs_model = 3,
     inv_od_sd_adm0 = 0.01,
     inv_od_sd_nopool = 1,

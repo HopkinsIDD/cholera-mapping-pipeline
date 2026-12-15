@@ -457,7 +457,7 @@ get_config_reporting_ratio <- function(config_dir) {
 #' get_config_severity_scalars
 #'
 #' The proportion of medically-attended sCh that is moderate-to-severe, for
-#' under 5 (default 0.12) and 5 and over (default 0.18; Camacho et al. 2018,
+#' under 5 (default 0.122) and 5 and over (default 0.183; Camacho et al. 2018,
 #' Yemen). Two global scalars read from the scaling: block, checked for
 #' agreement across configs.
 #'
@@ -466,7 +466,7 @@ get_config_reporting_ratio <- function(config_dir) {
 #' @export
 get_config_severity_scalars <- function(config_dir) {
   get_config_block_values(config_dir, "scaling", c("severity_u5", "severity_o5"),
-                          defaults = list(severity_u5 = 0.12, severity_o5 = 0.18))
+                          defaults = list(severity_u5 = 0.122, severity_o5 = 0.183))
 }
 
 #' get_config_pairing_settings
@@ -494,8 +494,9 @@ get_config_pairing_settings <- function(config_dir) {
     stop("pairing_mode must be index or pairwise, not '", vals$pairing_mode, "'")
   }
 
-  list(pairing_mode = vals$pairing_mode, n_draws = vals$pairwise_n_draws,
-       max_pairs = vals$pairwise_max_pairs, max_rows = vals$pairwise_max_rows)
+  # as.numeric: a yml value such as 5e+07 is read as text
+  list(pairing_mode = vals$pairing_mode, n_draws = as.numeric(vals$pairwise_n_draws),
+       max_pairs = as.numeric(vals$pairwise_max_pairs), max_rows = as.numeric(vals$pairwise_max_rows))
 }
 
 #' get_config_positivity_settings
@@ -1160,6 +1161,6 @@ summarise_deaths <- function(deaths_df,
     dplyr::summarise(dplyr::across(dplyr::all_of(value_cols), ~ sum(.x, na.rm = TRUE)), .groups = "drop") %>%
     tidyr::pivot_longer(dplyr::all_of(value_cols), names_to = "quantity", values_to = "value") %>%
     dplyr::group_by(dplyr::across(dplyr::all_of(c(keys, "quantity")))) %>%
-    dplyr::summarise(mean = mean(value), q025 = stats::quantile(value, 0.025),
+    dplyr::summarise(mean = mean(value), median = stats::median(value), q025 = stats::quantile(value, 0.025),
                      q975 = stats::quantile(value, 0.975), .groups = "drop")
 }
