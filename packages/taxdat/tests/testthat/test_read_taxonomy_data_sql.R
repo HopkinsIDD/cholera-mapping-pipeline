@@ -103,7 +103,8 @@ test_that("governance flags are validated", {
   }
   w <- .warnings_of(unified_dataset_behaviour = "Drop")
   expect_true(any(grepl("unified-dataset filter is disabled", w)))
-  expect_length(.warnings_of(unified_dataset_behaviour = "keep"), 0)
+  # public_only = TRUE: no private-source warning, so "keep" warns about nothing
+  expect_length(.warnings_of(unified_dataset_behaviour = "keep", public_only = TRUE), 0)
 })
 
 test_that("missing filters raise the documented warnings", {
@@ -111,8 +112,21 @@ test_that("missing filters raise the documented warnings", {
   expect_equal(sum(grepl("^No time filters", w)), 2)
   w <- .warnings_of(uids = NULL)
   expect_true(any(grepl("^No uid filters", w)))
-  # All filters given: no warning at all
-  expect_length(.warnings_of(), 0)
+  # All filters given and public data only: no warning at all
+  expect_length(.warnings_of(public_only = TRUE), 0)
+})
+
+test_that("public_only is validated and private pulls warn", {
+  for (bad in list("yes", NA, c(TRUE, FALSE))) {
+    expect_arg_error(public_only = bad)
+  }
+  expect_passes_validation(public_only = TRUE)
+  # Private sources are pulled by default and with public_only = FALSE: warning
+  private_warning <- "Observations from private sources are pulled"
+  expect_true(any(grepl(private_warning, .warnings_of(), fixed = TRUE)))
+  expect_true(any(grepl(private_warning, .warnings_of(public_only = FALSE), fixed = TRUE)))
+  # Public data only: no warning
+  expect_false(any(grepl(private_warning, .warnings_of(public_only = TRUE), fixed = TRUE)))
 })
 
 # ============================================================================
