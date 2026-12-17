@@ -12,25 +12,47 @@
 #       community_deaths = total_deaths - facility_deaths
 #
 # Steps 05-06 start from med_sCh (step 01), all medically attended sCh. Every input, intermediate and final output is
-# saved, with a manifest, as <config file name>_<object>_<scenario>.rds in scaling_output_dir.
+# saved, with a manifest, as <config file name>_<mapping hash>_<object>_<scenario>.rds in
+# scaling_output_dir (mapping hash: first 8 characters of the hash in the genquant file name).
+#
+# Folders:
+#   inputs   <CHOLERA_SCALING_INPUT_DIR>/data  raw data (care-seeking draws, WHO annual report, ...)
+#            <CHOLERA_SCALING_INPUT_DIR>/fits  the four Bayesian model fits and their lookup files
+#            (on Baobab hpc/unige/env.sh sets CHOLERA_SCALING_INPUT_DIR to the team share;
+#            otherwise Analysis/scaling_inputs in this checkout)
+#   models   CHOLERA_SCALING_CONFIG, otherwise Analysis/configs/scaling/bayesian_models_config.yml
+#   outputs  Analysis/output/scaling in this checkout
 # Needs in scope: config, config_file (path of the yml), file_names (get_filenames()), and
 # cholera_directory. The Bayesian model fits must already exist (fit_all_scaling_models.R).
 # Draw matching for every combine below: config scaling: pairing_mode (index = match by draw id,
 # or pairwise, with the inputs thinned to pairwise_n_draws draws).
 # The reports are made afterwards by generate_scaling_report.R.
 
-library(tidyverse)
+library(dplyr)    # the tidyverse packages used here (tidyverse itself is not installed on Baobab)
+library(tidyr)
+library(purrr)
+library(readr)
+library(stringr)
+library(tibble)
+library(ggplot2)
 library(taxdat)
 
-scaling_models_config <- file.path(cholera_directory, "scaling_test", "bayesian_models_config.yml")
-scaling_input_dir <- file.path(cholera_directory, "scaling_test", "scaling_test_input")
-scaling_output_dir <- file.path(cholera_directory, "scaling_test", "scaling_test_output")
+scaling_models_config <- scaling_models_config_path(cholera_directory)
+scaling_input_dir <- scaling_input_root(cholera_directory)
+scaling_data_dir <- file.path(scaling_input_dir, "data")    # raw data
+scaling_fits_dir <- file.path(scaling_input_dir, "fits")    # model fits and lookup files
+scaling_output_dir <- file.path(cholera_directory, "Analysis", "output", "scaling")
 case_filter_draws <- 1000          # smallest draw count across the configs' Stan fits
 scaling_seed <- 123                # same for every config: identical pairwise draw tables
-config_prefix <- tools::file_path_sans_ext(basename(config_file))
+# Output names start with <config file name>_<first 8 characters of the mapping hash>
+config_prefix <- make_scaling_prefix(config_file, file_names[["stan_genquant"]])
 
 if (!file.exists(file_names[["stan_genquant"]])) {
   stop("Genquant output not found, run the genquant step first: ", file_names[["stan_genquant"]])
+}
+for (d in c(scaling_data_dir, scaling_fits_dir)) {
+  if (!dir.exists(d)) stop("Scaling input folder not found: ", d,
+                           " (set CHOLERA_SCALING_INPUT_DIR, see hpc/unige/env.sh)")
 }
 if (!dir.exists(scaling_output_dir)) dir.create(scaling_output_dir, recursive = TRUE)
 set.seed(scaling_seed)
@@ -67,7 +89,7 @@ n_draws <- dplyr::n_distinct(mai_admin_case_draws$.draw)
 # Case draw id: the lineage column of the base draws (pairwise mode only)
 base_case_draws <- if (pairwise) dplyr::mutate(mai_admin_case_draws, case_draw = .draw) else mai_admin_case_draws
 
-sid <- scaling_input_dir
+sid <- scaling_fits_dir
 
 # By draw index every input is resampled to the number of case draws (thinned if the posterior
 # has more draws), so draw k of each input is combined; pairwise, each input is thinned to
@@ -82,7 +104,7 @@ align_input <- function(df, seed_offset) {
 }
 
 # Step 03 input: care-seeking posteriors (Wiens et al. 2025), global, no country column
-care_seek <- read_careseeking_draws(sid)
+care_seek <- read_careseeking_draws(scaling_data_dir)
 care_seek_mild <- align_input(care_seek$mild, 1)
 care_seek_severe <- align_input(care_seek$severe, 2)
 
@@ -168,7 +190,7 @@ cfr_draws <- dplyr::bind_rows(
 facility_lookup <- readr::read_csv(file.path(sid, "facility_country_lookup.csv"), show_col_types = FALSE)
 missing_facility_countries <- setdiff(unique(base_case_draws$country), facility_lookup$country)
 
-who_oc_file <- file.path(sid, "who_annual_report_OCs.csv")
+who_oc_file <- file.path(scaling_data_dir, "who_annual_report_OCs.csv")
 country_region <- if (file.exists(who_oc_file)) {
   readr::read_csv(who_oc_file, show_col_types = FALSE) %>%
     dplyr::transmute(country = `ISO-3 country code`, region = `WHO Region`) %>%
@@ -224,6 +246,9 @@ run_settings <- list(
   severity_scalars = severity_scalars, pairing = pairing,
   positivity_settings = positivity_settings, death_cfg = death_cfg,
   scaling_models_config = scaling_models_config,
+  scaling_input_dir = normalizePath(scaling_input_dir, mustWork = FALSE),
+  genquant_file = normalizePath(file_names[["stan_genquant"]], mustWork = FALSE),
+  fits_used = get_scaling_fit_record(scaling_fits_dir, positivity_settings$test_type),
   missing_age_countries = missing_age_countries,
   missing_positivity_countries = missing_positivity_countries,
   missing_cfr_countries = missing_cfr_countries,
@@ -262,7 +287,8 @@ save_out(deaths_all, "deaths_all", "06", "Facility, community and total deaths p
 save_out(deaths_summary, "deaths_summary", "06", "Deaths summary by country, admin level and period (mean and 95% interval)")
 save_out(deaths_summary, "deaths_summary", "06", "Deaths summary by country, admin level and period (csv copy)", file_type = "csv")
 save_out(deaths_summary_by_unit, "deaths_summary_by_unit", "06", "Deaths summary by admin unit and period, mean and 95% interval (csv)", file_type = "csv")
-save_out(run_settings, "scaling_run_settings", "all", "Settings of this run (scenario, severity, pairing, model settings, countries on a fallback)")
+save_out(run_settings, "scaling_run_settings", "all", "Settings of this run (scenario, severity, pairing, model settings, fits used, countries on a fallback)")
+save_out(get_output_sf_reload(config_list), "admin_sf", "00", "Admin unit polygons of this config (for the report maps)")
 if (pairwise) {
   save_out(pair_table_step02, "pair_table_step02", "02", "Pairwise: combined draw id and input draw ids, step 02")
   save_out(pair_table_step03, "pair_table_step03", "03", "Pairwise: combined draw id and input draw ids, step 03")

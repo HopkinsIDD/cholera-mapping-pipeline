@@ -49,7 +49,7 @@ opt_list <- list(
               default = "./Analysis/scaling_input/",
               help = "Output directory (shared with run_scaling.R (step 7 of set_parameters.R))"),
   make_option(c("-g", "--models_config"), type = "character",
-              default = "./scaling_test/bayesian_models_config.yml",
+              default = taxdat::scaling_models_config_path(),
               help = "bayesian_models_config.yml: paths, sampler and age settings (defaults used if the file is missing)"),
   make_option(c("-r", "--refit"), type = "logical", default = FALSE,
               help = "Re-fit even if a cached fit .rds already exists"),

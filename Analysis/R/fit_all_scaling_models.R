@@ -23,7 +23,8 @@
 # Force a refit of everything with --force_refit TRUE (or force_refit: true in the config).
 #
 # Run from the repository root:
-#   Rscript Analysis/R/fit_all_scaling_models.R -g ./scaling_test/bayesian_models_config.yml
+#   Rscript Analysis/R/fit_all_scaling_models.R            (models config: CHOLERA_SCALING_CONFIG)
+#   Rscript Analysis/R/fit_all_scaling_models.R -g other.yml
 
 library(optparse)
 library(taxdat)
@@ -32,7 +33,7 @@ library(taxdat)
 
 opt_list <- list(
   make_option(c("-g", "--models_config"), type = "character",
-              default = "./scaling_test/bayesian_models_config.yml",
+              default = taxdat::scaling_models_config_path(),
               help = "Bayesian models config yml (defaults are used if the file is missing)"),
   make_option(c("--script_dir"), type = "character", default = "./Analysis/R/",
               help = "Directory with the four fit scripts"),

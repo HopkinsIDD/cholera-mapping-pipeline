@@ -5,15 +5,23 @@
 # saved files, adds the map geometry, and renders Analysis/R/scaling_full_report.Rmd once per
 # country, to <output_dir>/scaling_report_<country>_<scenario>.html.
 #
-# Reads from --scaling_output_dir the files <config file name>_<object>_<scenario>.rds written by
-# step 7 for every yml in --config_dir. The reporting scenario is the one in the configs'
+# Reads from --scaling_output_dir (default Analysis/output/scaling) the files
+# <config file name>_<mapping hash>_<object>_<scenario>.rds written by step 7 for every yml in
+# --config_dir (the configs that were run), and writes the reports to --output_dir (default
+# Analysis/output/scaling_reports). The reporting scenario is the one in the configs'
 # scaling: block (all configs must agree). Run it once per scenario.
 #
 # Assumption: all configs were run with the same number of case draws (filter_draws) and seed,
 # so the input draw tables (p_u5, care-seeking, positivity, CFR, facility proportion) are the
 # same in every config; the first config that has a country's rows supplies them.
 
-library(tidyverse)
+library(dplyr)    # the tidyverse packages used here (tidyverse itself is not installed on Baobab)
+library(tidyr)
+library(purrr)
+library(readr)
+library(stringr)
+library(tibble)
+library(ggplot2)
 library(sf)
 library(optparse)
 library(foreach)
@@ -24,15 +32,15 @@ library(knitr)
 library(yaml)
 
 opt_list <- list(
-  make_option(c("-d", "--config_dir"), default = "./scaling_test/scaling_test_configs",
-              type = "character", help = "Directory with the config ymls that step 7 was run for"),
-  make_option(c("-t", "--scaling_output_dir"), default = "./scaling_test/scaling_test_output/",
+  make_option(c("-d", "--config_dir"), default = NULL,
+              type = "character", help = "Directory with the config ymls that step 7 was run for (required)"),
+  make_option(c("-t", "--scaling_output_dir"), default = "./Analysis/output/scaling/",
               type = "character", help = "Directory where step 7 saved its outputs"),
-  make_option(c("-o", "--output_dir"), default = "./scaling_test/scaling_test_output/",
+  make_option(c("-o", "--output_dir"), default = "./Analysis/output/scaling_reports/",
               type = "character", help = "Where the html reports are written"),
-  make_option(c("-x", "--data_dir"), default = "./scaling_test/scaling_test_output/",
-              type = "character", help = "Directory with all data (geometry lookups)"),
-  make_option(c("-y", "--interm_dir"), default = "./scaling_test/scaling_test_output/",
+  make_option(c("-x", "--data_dir"), default = "./Analysis/data/",
+              type = "character", help = "Mapping outputs (geometry, only for runs saved before admin_sf)"),
+  make_option(c("-y", "--interm_dir"), default = "./Analysis/output/scaling_reports/",
               type = "character", help = "Intermediate outputs directory (geometry)"),
   make_option(c("-m", "--rmd_template"), default = "./Analysis/R/scaling_full_report.Rmd",
               type = "character", help = "Report template"),
@@ -44,6 +52,7 @@ opt_list <- list(
 )
 opt <- parse_args(OptionParser(option_list = opt_list))
 
+if (is.null(opt$config_dir)) stop("Give the folder of the configs that were run: -d <config folder>")
 if (!file.exists(opt$rmd_template)) stop("Report template not found: ", opt$rmd_template)
 if (!dir.exists(opt$output_dir)) dir.create(opt$output_dir, recursive = TRUE)
 
@@ -52,7 +61,18 @@ if (!dir.exists(opt$output_dir)) dir.create(opt$output_dir, recursive = TRUE)
 reporting_scenario <- attr(get_config_reporting_ratio(opt$config_dir), "scenario")
 out_suffix <- make_scenario_suffix(NULL, reporting_scenario)
 config_files <- list.files(opt$config_dir, pattern = "\\.ya?ml$", full.names = TRUE)
-prefixes <- tools::file_path_sans_ext(basename(config_files))
+# Each config's outputs start with <config file name>_<mapping hash>; the newest run is used
+prefixes <- purrr::map_chr(config_files, find_scaling_prefix, output_dir = opt$scaling_output_dir,
+                           suffix = out_suffix)
+if (all(is.na(prefixes))) {
+  stop("No scaling outputs for scenario ", reporting_scenario, " in ", opt$scaling_output_dir,
+       ". Did step 7 (run_scaling.R in set_parameters.R) run for these configs?")
+}
+if (any(is.na(prefixes))) {
+  warning("No scaling outputs for config(s): ",
+          paste(basename(config_files[is.na(prefixes)]), collapse = ", "))
+}
+prefixes <- prefixes[!is.na(prefixes)]
 
 saved_file <- function(prefix, name, file_type = "rds") {
   make_std_output_name(opt$scaling_output_dir, fun_name = name, prefix = prefix,
@@ -122,12 +142,23 @@ geo_run <- function(fun, fun_name, ...) {
           data_dir = opt$data_dir, output_file_type = "rds", verbose = opt$verbose, ...)
 }
 
-all_country_sf <- geo_run(postprocess_adm0_sf, "adm0_sf")
-opt$redo_auxilliary <- FALSE
-get_all_admin_sf <- function(config_list, redo_aux = FALSE) {
-  taxdat::get_output_sf_reload(config_list = config_list, redo = redo_aux)
+# Step 7 saves the polygons of each config (admin_sf); older runs did not, and then they are
+# read from the mapping outputs in --data_dir (needs the file_names: block in the configs).
+admin_sf_files <- purrr::map_chr(prefixes, saved_file, name = "admin_sf")
+if (all(file.exists(admin_sf_files))) {
+  all_admin_sf <- purrr::map(admin_sf_files, readRDS) %>%
+    dplyr::bind_rows() %>%
+    dplyr::distinct(location_period_id, .keep_all = TRUE) %>%
+    tidy_shapefiles()
+  all_country_sf <- dplyr::filter(all_admin_sf, admin_level == "ADM0")
+} else {
+  all_country_sf <- geo_run(postprocess_adm0_sf, "adm0_sf")
+  opt$redo_auxilliary <- FALSE
+  get_all_admin_sf <- function(config_list, redo_aux = FALSE) {
+    taxdat::get_output_sf_reload(config_list = config_list, redo = redo_aux)
+  }
+  all_admin_sf <- geo_run(get_all_admin_sf, "all_admin_sf")
 }
-all_admin_sf <- geo_run(get_all_admin_sf, "all_admin_sf")
 lakes_sf <- tryCatch(taxdat::get_lakes(), error = function(e) NULL)
 
 

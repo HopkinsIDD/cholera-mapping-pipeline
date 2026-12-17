@@ -39,7 +39,7 @@ opt_list <- list(
               help = "Directory with the age model fit; outputs are written here"),
   make_option(c("-s", "--stan_dir"), type = "character", default = "./Analysis/Stan/"),
   make_option(c("-g", "--models_config"), type = "character",
-              default = "./scaling_test/bayesian_models_config.yml",
+              default = taxdat::scaling_models_config_path(),
               help = "bayesian_models_config.yml: paths, sampler and positivity settings (defaults used if the file is missing)"),
   make_option(c("-t", "--test_type"), type = "character", default = NULL,
               help = "culture_pcr (primary, default) or rdt (default: from the config, else culture_pcr)"),

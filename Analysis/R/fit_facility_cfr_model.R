@@ -34,7 +34,7 @@ opt_list <- list(
               default = "./Analysis/scaling_input/", help = "Output directory"),
   make_option(c("-s", "--stan_dir"), type = "character", default = "./Analysis/Stan/"),
   make_option(c("-g", "--models_config"), type = "character",
-              default = "./scaling_test/bayesian_models_config.yml",
+              default = taxdat::scaling_models_config_path(),
               help = "bayesian_models_config.yml: paths, sampler and cfr settings (defaults used if the file is missing)"),
   make_option(c("--model_id"), type = "character", default = NULL, help = "CFR model id; only E is implemented"),
   make_option(c("--year_from"), type = "integer", default = NULL, help = "First year kept (config: cfr: year_from)"),
