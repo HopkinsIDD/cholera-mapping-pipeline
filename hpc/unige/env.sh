@@ -57,6 +57,14 @@ export CMP_DATA="${CMP_DATA:-$SHARE/data}"           # pre-pulled observations (
 export CMP_BACKUPS="${CMP_BACKUPS:-$SHARE/backups}"
 export CMP_DIAGNOSTICS="${CMP_DIAGNOSTICS:-$SHARE/diagnostics}"   # figures and extracts
 export CMP_SECRETS="${CMP_SECRETS:-$SHARE/secrets}"  # db.env, superuser.pw (mode 640/600)
+# Scaling (step 7 of set_parameters.R): inputs shared by the team, not in git.
+#   data/  raw data (care-seeking draws, age data, positivity, WHO CFR, facility records)
+#   fits/  the four Bayesian model fits (fit_all_scaling_models.R), one copy for everyone
+# Scaling outputs go to Analysis/output/scaling in each user's checkout (no variable).
+export CMP_SCALING_INPUTS="${CMP_SCALING_INPUTS:-$SHARE/scaling_inputs}"
+export CHOLERA_SCALING_INPUT_DIR="${CHOLERA_SCALING_INPUT_DIR:-$CMP_SCALING_INPUTS}"
+# Bayesian models config (written by Analysis/R/write_bayesian_models_config.R); defaults if missing
+export CHOLERA_SCALING_CONFIG="${CHOLERA_SCALING_CONFIG:-$CMP_SCALING_INPUTS/bayesian_models_config.yml}"
 
 # --- PostgreSQL server (runs in the Apptainer image) ------------------------
 # Set CHOLERA_SIF="" to use native binaries (testing on a workstation)

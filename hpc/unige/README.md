@@ -18,6 +18,10 @@ hpc/unige/
     covariates_precompute.sh  array: one covariate per task, no database access
     covariates_ingest.sh   load pre-computed covariates (serial)
     mapping_run.sh         set_parameters.R for one config (Stan skipped by default)
+    install_cmdstan.sh     CmdStan 2.34.0 into ~/.cmdstan (needed for Stan and the scaling fits)
+    scaling_fit_models.sh  the four Bayesian model fits of the scaling, shared by the team
+                           (settings: Analysis/R/write_bayesian_models_config.R)
+    scaling_report.sh      one html scaling report per country
     db_backup.sh           pg_dump of the database to $CMP_BACKUPS (keeps 3)
     db_diagnostics.sh      figures: build, covariates by year, test-run extraction
     worldpop_g2_convert.sh WorldPop Global 2 GeoTIFFs -> yearly population NetCDF
@@ -609,6 +613,70 @@ boundary on the login node first; compute nodes have no internet:
 source hpc/unige/env.sh && Rscript -e 'taxdat::cache_admin_units("BDI", 0)'
 sbatch hpc/unige/slurm/covariates_extract_country.sh BDI
 ```
+
+## Scaling (step 7 of set_parameters.R)
+
+After the mapping model and its generated quantities, `set_parameters.R` runs
+`Analysis/R/run_scaling.R`: case draws per admin unit become all suspected and
+confirmed cases and deaths. It needs the genquant output, so Stan must run
+(`CHOLERA_SKIP_STAN=FALSE`); with Stan skipped the scaling is skipped too.
+
+| What | Where | Who writes it |
+|---|---|---|
+| Raw scaling data (team only, not in git) | `$SHARE/scaling_inputs/data/` | copied once from a laptop |
+| Bayesian model fits | `$SHARE/scaling_inputs/fits/` | `scaling_fit_models.sh`, one copy for everyone |
+| Models config | `$SHARE/scaling_inputs/bayesian_models_config.yml` | `Analysis/R/write_bayesian_models_config.R`; defaults if missing |
+| Mapping outputs | `Analysis/data/` in your checkout | `mapping_run.sh` |
+| Scaling outputs | `Analysis/output/scaling/` in your checkout | step 7 |
+| Scaling reports | `Analysis/output/scaling_reports/` in your checkout | `scaling_report.sh` |
+
+`env.sh` sets `CHOLERA_SCALING_INPUT_DIR` (the share folder above) and
+`CHOLERA_SCALING_CONFIG`. Each run saves which fits it used (fit date and
+fingerprint) in its `scaling_run_settings` file and in the report.
+A refit overwrites the fits for everyone: agree on it before running
+`scaling_fit_models.sh --force_refit TRUE`.
+
+### Test run (one country, one period)
+
+1. Laptop: copy the raw data (ten files) to the share.
+   ```bash
+   ssh USER@login1.baobab.hpc.unige.ch mkdir -p /home/shares/azman/cholera_mapping/scaling_inputs/data
+   rsync -av prop_sought_general_est.csv prop_sought_severe_est.csv \
+     cholera_age_data.csv cholera_totals.csv positivity_all_years_clean.csv \
+     prop_pos_adj_est.csv who_annual_report.csv who_annual_report_OCs.csv \
+     GB_scale_factors.xlsx facility_record_exclusions.csv \
+     USER@login1.baobab.hpc.unige.ch:/home/shares/azman/cholera_mapping/scaling_inputs/data/
+   ```
+2. Cluster, login node: code, packages and CmdStan.
+   ```bash
+   cd ~/projects/cholera-mapping-pipeline && git pull
+   export CMP_PROFILE=baobab_raw_g2 && source hpc/unige/env.sh
+   chmod -R g+rwX $SHARE/scaling_inputs                  # the whole team reads the data and fits
+   sbatch hpc/unige/slurm/install_r_packages.sh          # taxdat changed
+   mkdir -p ~/.cmdstan && curl -L -o ~/.cmdstan/cmdstan-2.34.0.tar.gz \
+     https://github.com/stan-dev/cmdstan/releases/download/v2.34.0/cmdstan-2.34.0.tar.gz
+   sbatch hpc/unige/slurm/install_cmdstan.sh             # once per user
+   ```
+3. Write the models config (once; `--help` lists the settings), then fit the models
+   (once for the team; skipped next time if nothing changed).
+   ```bash
+   Rscript Analysis/R/write_bayesian_models_config.R      # to $CHOLERA_SCALING_CONFIG
+   sbatch hpc/unige/slurm/scaling_fit_models.sh
+   ls $SHARE/scaling_inputs/fits                          # fit_*.rds, *_lookup.csv, fit_signatures.rds
+   ```
+4. Map and scale one config, Stan on. Put the config alone in a folder.
+   ```bash
+   mkdir -p ~/scaling_test_configs && cp CONFIG.yml ~/scaling_test_configs/
+   CHOLERA_SKIP_STAN=FALSE sbatch --time=24:00:00 hpc/unige/slurm/mapping_run.sh \
+     ~/scaling_test_configs/CONFIG.yml OBSERVATIONS.rds
+   grep -i "scaling\|Scenario" logs/mapping_run_<JOBID>.log
+   ls Analysis/output/scaling                             # <config>_*_primary.rds and the manifest
+   ```
+5. Report.
+   ```bash
+   sbatch hpc/unige/slurm/scaling_report.sh ~/scaling_test_configs
+   ls Analysis/output/scaling_reports
+   ```
 
 ## Cost (billing units: 1 BU = 1 core-hour; memory counts 25 %)
 

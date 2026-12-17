@@ -331,73 +331,156 @@ run_all <- function(
     export_packages <- c("tidyverse", "magrittr", "foreach", "rstan", "cmdstanr",
                          "lubridate", "sf", "taxdat")
     
-    if(!is.null(postprocess_fun_opts) & all(names(postprocess_fun_opts) == "col")){
-      if(postprocess_fun_opts$col == "pop_high_risk"){
-      
-      new_configs= NULL
-      for (config_idx in 1:length(configs)) {
-        configs_tmp <- read_yaml_for_data(configs[config_idx],data_dir)
+    if (!is.null(postprocess_fun_opts) & all(names(postprocess_fun_opts) == "col")) {
+      if (postprocess_fun_opts$col == "pop_high_risk") {
         
-        genquant <- readRDS(configs_tmp$file_names$stan_genquant_filename)
+        ## bug fix 29 Oct 2026 CA
+        # Old code (commented out for reference) had two compounding bugs:
+        #  1. `new_configs` was overwritten each loop iteration instead of
+        #     accumulating exclusions, so only the LAST flagged config was
+        #     ever dropped.
+        #  2. `which(risk_cat_dict == ">100")` never matched anything --
+        #     get_risk_cat_dict() actually returns "\u2265100" (U+2265) --
+        #     so high_risk_var was malformed and every config spuriously
+        #     "failed" the check, triggering a false
+        #     "No countries ... have high risk population." stop().
+        # Fixed by using a `keep` logical vector (correct accumulation) and
+        # the correct "\u2265100" label.
+        #
+        #   new_configs= NULL
+        #   for (config_idx in 1:length(configs)) {
+        #     configs_tmp <- read_yaml_for_data(configs[config_idx],data_dir)
+        #
+        #     genquant <- readRDS(configs_tmp$file_names$stan_genquant_filename)
+        #
+        #     # Get dictionnary of risk categories
+        #     risk_cat_dict <- get_risk_cat_dict()
+        #     high_risk_ind <- which(risk_cat_dict == ">100")
+        #     high_risk_var <- stringr::str_glue("tot_pop_risk[{high_risk_ind},3]")
+        #
+        #     tot_pop_risk <- genquant$draws("tot_pop_risk") %>%
+        #       draws_to_df(var_name = "tot_pop_risk",
+        #                   to_name = "variable",
+        #                   to_value = "tot_pop_risk")
+        #
+        #     if(!any(tot_pop_risk$variable==high_risk_var)){
+        #       new_configs <- configs[-config_idx]
+        #       print(paste0("no high risk population for ", configs_tmp$countries_name))
+        #     }
+        #
+        #   }
+        #   if(is.null(new_configs)){
+        #     stop("No countries in this config list have high risk population.")
+        #   } else {
+        #
+        #     configs <- new_configs
+        #   }
         
-        # Get dictionnary of risk categories
-        risk_cat_dict <- get_risk_cat_dict()
-        high_risk_ind <- which(risk_cat_dict == ">100")
-        high_risk_var <- stringr::str_glue("tot_pop_risk[{high_risk_ind},3]")                       
-        
-        tot_pop_risk <- genquant$draws("tot_pop_risk") %>% 
-          draws_to_df(var_name = "tot_pop_risk",
-                      to_name = "variable",
-                      to_value = "tot_pop_risk") 
-        
-        if(!any(tot_pop_risk$variable==high_risk_var)){
-          new_configs <- configs[-config_idx]
-          print(paste0("no high risk population for ", configs_tmp$countries_name))
+        keep <- rep(TRUE, length(configs))
+        for (config_idx in seq_along(configs)) {
+          configs_tmp <- read_yaml_for_data(configs[config_idx], data_dir)
+          genquant <- readRDS(configs_tmp$file_names$stan_genquant_filename)
+          risk_cat_dict <- get_risk_cat_dict()
+          high_risk_ind <- which(risk_cat_dict == "\u2265100")
+          high_risk_var <- stringr::str_glue("tot_pop_risk[{high_risk_ind},3]")
+          tot_pop_risk <- genquant$draws("tot_pop_risk") %>%
+            draws_to_df(var_name = "tot_pop_risk",
+                        to_name = "variable",
+                        to_value = "tot_pop_risk")
+          if (!any(tot_pop_risk$variable == high_risk_var)) {
+            keep[config_idx] <- FALSE
+            print(paste0("no high risk population for ", configs_tmp$countries_name))
+          }
         }
-        
+        if (!any(keep)) {
+          warning("No countries in this config list have high risk population -- skipping ",
+                  fun_name, " and returning NULL.")
+          configs <- character(0)
+        } else {
+          configs <- configs[keep]
+        }
+        ## end bug fix
       }
-      if(is.null(new_configs)){
-        stop("No countries in this config list have high risk population.")
-      } else {
-        
-        configs <- new_configs
-      }
-    }}
-      
+    }
     
-    all_res <- foreach(
-      config = configs,
-      .combine = dplyr::bind_rows,
-      .errorhandling = error_handling,
-      .packages = export_packages) %do% { 
-        
-        args <- list(config = config,
-                     redo = redo_interm,
-                     redo_aux = redo_aux,
-                     prefix = prefix,
-                     suffix = suffix,
-                     fun_name = fun_name,
-                     fun = fun,
-                     output_dir = interm_dir,
-                     data_dir = data_dir,
-                     verbose = verbose,
-                     fun_opts = fun_opts)
-        
-        res <- do.call(postprocess_wrapper, args)
-        
-        # Set country name
-        res$country <- get_country_from_string(config)
-        
-        res
-      }
+    # BUGFIX 29 Oct 2026 CA: configs can now legitimately come back as
+    # character(0) from the pop_high_risk filtering above, so skip foreach()
+    # entirely rather than let it error on an empty iteration set.
+    #
+    # Old code (commented out for reference) called foreach() unconditionally:
+    #
+    #   all_res <- foreach(
+    #     config = configs,
+    #     .combine = dplyr::bind_rows,
+    #     .errorhandling = error_handling,
+    #     .packages = export_packages) %do% {
+    #
+    #       args <- list(config = config,
+    #                    redo = redo_interm,
+    #                    redo_aux = redo_aux,
+    #                    prefix = prefix,
+    #                    suffix = suffix,
+    #                    fun_name = fun_name,
+    #                    fun = fun,
+    #                    output_dir = interm_dir,
+    #                    data_dir = data_dir,
+    #                    verbose = verbose,
+    #                    fun_opts = fun_opts)
+    #
+    #       res <- do.call(postprocess_wrapper, args)
+    #
+    #       # Set country name
+    #       res$country <- get_country_from_string(config)
+    #
+    #       res
+    #     }
+    #
+    #   if (!is.null(postprocess_fun)) {
+    #     args <- c(
+    #       list(df = all_res),
+    #       postprocess_fun_opts
+    #     )
+    #
+    #     all_res <- do.call(postprocess_fun, args)
+    #   }
     
-    if (!is.null(postprocess_fun)) {
-      args <- c(
-        list(df = all_res),
-        postprocess_fun_opts
-      )
+    if (length(configs) == 0) {
+      all_res <- NULL
+    } else {
+      all_res <- foreach(
+        config = configs,
+        .combine = dplyr::bind_rows,
+        .errorhandling = error_handling,
+        .packages = export_packages) %do% {
+          
+          args <- list(config = config,
+                       redo = redo_interm,
+                       redo_aux = redo_aux,
+                       prefix = prefix,
+                       suffix = suffix,
+                       fun_name = fun_name,
+                       fun = fun,
+                       output_dir = interm_dir,
+                       data_dir = data_dir,
+                       verbose = verbose,
+                       fun_opts = fun_opts)
+          
+          res <- do.call(postprocess_wrapper, args)
+          
+          # Set country name
+          res$country <- get_country_from_string(config)
+          
+          res
+        }
       
-      all_res <- do.call(postprocess_fun, args)
+      if (!is.null(postprocess_fun)) {
+        args <- c(
+          list(df = all_res),
+          postprocess_fun_opts
+        )
+        
+        all_res <- do.call(postprocess_fun, args)
+      }
     }
     
     save_file_generic(res = all_res, 
@@ -924,7 +1007,14 @@ postprocess_pop_at_high_risk <- function(config_list,
   
   # Get dictionnary of risk categories
   risk_cat_dict <- get_risk_cat_dict()
-  high_risk_ind <- which(risk_cat_dict == ">100")
+  #high_risk_ind <- which(risk_cat_dict == ">100")
+  # BUGFIX: get_risk_cat_dict() returns "\u2265100" (Unicode "greater-or-equal",
+  # U+2265), not the ASCII ">100". The old ">100" never matched anything, so
+  # `which(...)` silently returned integer(0) and high_risk_var downstream was
+  # malformed -- this is what ultimately produced the
+  # "object 'pop_high_risk' not found" error several steps later.
+  high_risk_ind <- which(risk_cat_dict == "\u2265100")
+  ##end bug fix
   high_risk_var <- stringr::str_glue("tot_pop_risk[{high_risk_ind},3]")                       
   
   # Get mean annual incidence summary
@@ -1914,4 +2004,67 @@ postprocess_WHO_est <- function(config_list,
   who_ests <- sf_cases %>% dplyr::filter(OC_UID %in% who_OCs$Related.WHO.Annual.Report.OC)
   
   who_ests
+}
+
+#' postprocess_admin_cases_draws
+#'
+#' Case draws for every output admin unit (ADM0 and all subnational levels),
+#' for one country's config -- the draw-level counterpart of
+#' postprocess_mean_annual_cases(). Unchanged in the updated approach: the
+#' base input of the scaling chain (step 01), so that country-level factors can
+#' be broadcast, via combine_draws(), to every admin unit of that country.
+#'
+#' filter_draws caps the number of draws kept per country, so every country
+#' contributes the same number of real draws. It also limits the size of pairwise
+#' combinations downstream, so its default needs review.
+#'
+#' @param config_list config list
+#' @param redo_aux whether to rebuild the output shapefile join
+#' @param filter_draws number of draws to keep per country (set this to the
+#' smallest raw draw count produced across your country configs' Stan fits)
+#'
+#' @return tibble with one row per admin unit per draw: .draw, admin_cases,
+#' location_period_id, admin_level, country, period_start, period_end, and any
+#' other columns carried by output_shapefiles
+#' @export
+postprocess_admin_cases_draws <- function(config_list,
+                                          redo_aux = FALSE,
+                                          filter_draws = 1000) {
+
+  # Get genquant data
+  genquant <- readRDS(config_list$file_names$stan_genquant_filename)
+
+  # location_mean_cases_output is indexed over every output location for
+  # this country's config (ADM0 and subnational alike).
+  draws <- genquant$draws("location_mean_cases_output")
+  # A short test run may have fewer posterior draws than asked for: use them all
+  n_available <- prod(dim(draws)[1:2])
+  if (!is.null(filter_draws) && filter_draws > n_available) {
+    message("Only ", n_available, " case draws in ", config_list$file_names$stan_genquant_filename,
+            " (asked for ", filter_draws, "): using all of them")
+    filter_draws <- n_available
+  }
+  cases_draws <- draws %>%
+    draws_to_df(var_name = "location_mean_cases_output", filter_draws = filter_draws)
+
+  # Get the output shapefiles (admin_level, location_period_id, country,
+  # shp_id, ...) for every admin unit and join
+  output_shapefiles <- get_output_sf_reload(config_list = config_list,
+                                            redo = redo_aux)
+
+  res <- join_output_shapefiles(output = cases_draws,
+                                output_shapefiles = output_shapefiles %>%
+                                  sf::st_drop_geometry(),
+                                var_col = "variable") %>%
+    dplyr::select(-variable) %>%
+    dplyr::rename(admin_cases = value)
+
+  # Tag every row with which config (time window) produced it. .draw indices
+  # are independent per config (separate Stan fits), so (country, period, .draw)
+  # is what makes a draw unique per admin unit once a country has several configs.
+  res <- res %>%
+    dplyr::mutate(period_start = config_list$start_time,
+                  period_end = config_list$end_time)
+
+  res
 }

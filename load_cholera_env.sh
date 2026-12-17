@@ -12,6 +12,7 @@ module load HarfBuzz/4.2.1
 module load FriBidi/1.0.12
 module load CMake/3.24.3
 module load libwebp/1.2.4
+module load Pandoc/2.13
 module load PostgreSQL/14.4
 
 export PATH="$HOME/quarto-1.5.57/bin:$PATH"
