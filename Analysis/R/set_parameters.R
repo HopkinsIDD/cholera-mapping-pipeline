@@ -602,8 +602,14 @@ for(t_idx in 1:length(all_test_idx)){
     recompile <- FALSE
   }
   
-  ## scaling pipeline
-  source(file.path(cholera_directory, "Analysis/R/run_scaling.R"))
+  ## Step 7: scaling pipeline (needs the genquant output of step 6)
+  if (file.exists(file_names[["stan_genquant"]])) {
+    config_file <- opt[["config"]]   # run_scaling.R names its outputs after this config file
+    source(file.path(cholera_directory, "Analysis/R/run_scaling.R"))
+  } else {
+    print("Skipping the scaling: no genquant output (Stan was skipped or failed).")
+    warning("Skipping the scaling: no genquant output (Stan was skipped or failed).")
+  }
 
   # Drop this run's per-run tables (they are rebuilt from the data file if a
   # later stage is re-run)
