@@ -86,6 +86,9 @@ Collate:
     'taxdat-package.R'
     'transform_covariates.R'
     'worldpop_g2.R'
+    'bayesian_models_config.R'
+    'scaling.R'
+    'scaling_outputs.R'
 VignetteBuilder: knitr
 LazyData: true
 Config/roxygen2/version: 8.1.0

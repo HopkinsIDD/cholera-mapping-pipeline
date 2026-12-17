@@ -2036,7 +2036,15 @@ postprocess_admin_cases_draws <- function(config_list,
 
   # location_mean_cases_output is indexed over every output location for
   # this country's config (ADM0 and subnational alike).
-  cases_draws <- genquant$draws("location_mean_cases_output") %>%
+  draws <- genquant$draws("location_mean_cases_output")
+  # A short test run may have fewer posterior draws than asked for: use them all
+  n_available <- prod(dim(draws)[1:2])
+  if (!is.null(filter_draws) && filter_draws > n_available) {
+    message("Only ", n_available, " case draws in ", config_list$file_names$stan_genquant_filename,
+            " (asked for ", filter_draws, "): using all of them")
+    filter_draws <- n_available
+  }
+  cases_draws <- draws %>%
     draws_to_df(var_name = "location_mean_cases_output", filter_draws = filter_draws)
 
   # Get the output shapefiles (admin_level, location_period_id, country,

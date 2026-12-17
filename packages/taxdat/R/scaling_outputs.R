@@ -47,3 +47,58 @@ write_step_manifest <- function(manifest, output_dir, prefix = NULL, suffix = NU
   save_file_generic(manifest, res_file, file_type = "csv")
   invisible(res_file)
 }
+
+#' make_scaling_prefix
+#'
+#' Start of every scaling output file name: <config file name>_<mapping hash>. The mapping
+#' hash is the first n characters of the md5 hash in the genquant file name (see
+#' make_short_filename()), so two configs with the same file name but different mapping
+#' settings never overwrite each other's scaling outputs. If the genquant file name has no
+#' hash, the config file name alone is used (with a warning).
+#'
+#' @param config_file path of the config yml
+#' @param genquant_file path of the genquant output the scaling read
+#' @param n number of hash characters kept (default 8)
+#' @return the prefix
+#' @export
+make_scaling_prefix <- function(config_file, genquant_file, n = 8) {
+  config_name <- tools::file_path_sans_ext(basename(config_file))
+  hash <- stringr::str_match(basename(genquant_file), "_([0-9a-f]{32})\\.")[, 2]
+  if (is.na(hash)) {
+    warning("No mapping hash in ", basename(genquant_file), ": scaling outputs are named after the config alone")
+    return(config_name)
+  }
+  paste(config_name, substr(hash, 1, n), sep = "_")
+}
+
+#' find_scaling_prefix
+#'
+#' Finds the prefix (<config file name>_<mapping hash>) of the scaling outputs saved for one
+#' config and scenario, by looking for its scaling_run_settings file. If the config was run
+#' with several mapping settings, the most recent run is used, with a message. Outputs
+#' saved before the hash was added (<config file name> alone) are found too.
+#'
+#' @param output_dir folder of the scaling outputs
+#' @param config_file path of the config yml
+#' @param suffix scenario suffix (e.g. "primary")
+#' @return the prefix, or NA if no run was found
+#' @export
+find_scaling_prefix <- function(output_dir, config_file, suffix) {
+  config_name <- tools::file_path_sans_ext(basename(config_file))
+  tail_name <- paste0("_scaling_run_settings_", suffix, ".rds")
+  files <- list.files(output_dir, pattern = "_scaling_run_settings_.*\\.rds$", full.names = TRUE)
+  files <- files[endsWith(basename(files), tail_name)]
+  prefixes <- substr(basename(files), 1, nchar(basename(files)) - nchar(tail_name))
+  keep <- prefixes == config_name |
+    (startsWith(prefixes, paste0(config_name, "_")) &
+       grepl("^[0-9a-f]{8}$", substring(prefixes, nchar(config_name) + 2)))
+  files <- files[keep]
+  prefixes <- prefixes[keep]
+  if (length(files) == 0) return(NA_character_)
+  newest <- which.max(file.mtime(files))
+  if (length(files) > 1) {
+    message("Config ", config_name, " has scaling outputs from ", length(files),
+            " mapping runs (", paste(prefixes, collapse = ", "), "); using the newest: ", prefixes[newest])
+  }
+  prefixes[newest]
+}
