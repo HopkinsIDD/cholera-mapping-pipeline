@@ -1,0 +1,1608 @@
+---
+title: "Scaling report: cases and deaths"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    df_print: paged
+params:
+  country: NA
+  config_dir: NA
+  mai_admin_case_draws: NA
+  med_sCh: NA
+  age_severity_pieces: NA
+  med_mild: NA
+  med_severe: NA
+  all_mild: NA
+  all_severe: NA
+  all_sCh: NA
+  all_cCh: NA
+  prop_conf_draws: NA
+  p_u5_draws: NA
+  care_seek_mild: NA
+  care_seek_severe: NA
+  cfr_draws: NA
+  facility_prop_draws: NA
+  facility_deaths: NA
+  deaths_all: NA
+  deaths_summary: NA
+  run_settings: NA
+  all_admin_sf: NA
+  all_country_sf: NA
+  lakes_sf: NA
+  generated_at: NA
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 9, fig.height = 5)
+```
+
+```{r helpers, include=TRUE}
+# All the helper functions for the report
+
+# ---- Config settings -------------------------------------------------------
+
+# Recursively flattens a parsed YAML list (nested blocks like stan:, scaling:,
+# file_names: included) into a two-column Setting/Value tibble, so "every
+# config setting" ends up visible in the report, not just top-level scalars.
+# A vector value (e.g. summary_admin_levels: [0, 1, 2]) is collapsed to a
+# single comma-separated string rather than one row per element.
+flatten_config <- function(x, prefix = "") {
+  if (length(x) == 0) return(tibble::tibble(Setting = character(), Value = character()))
+  purrr::imap_dfr(x, function(val, name) {
+    key <- if (nzchar(prefix)) paste0(prefix, ".", name) else name
+    if (is.list(val)) {
+      if (length(val) == 0) return(tibble::tibble(Setting = key, Value = ""))
+      flatten_config(val, key)
+    } else {
+      tibble::tibble(Setting = key, Value = paste(as.character(val), collapse = ", "))
+    }
+  })
+}
+
+# Reads every *.yml/*.yaml in config_dir once and flattens each into a
+# Setting/Value table, keeping both the human-readable countries_name (e.g.
+# "BDI") and the raw countries code (e.g. "2") from each file, since it is
+# not certain from these scripts alone which one the draws' own "country"
+# column holds -- get_country_config_tables() below matches against either.
+load_all_configs <- function(config_dir) {
+  config_files <- list.files(config_dir, pattern = "\\.ya?ml$", full.names = TRUE)
+  if (length(config_files) == 0) {
+    warning("No .yml/.yaml files found in ", config_dir, " -- config settings section will be empty")
+    return(list())
+  }
+  purrr::map(config_files, function(f) {
+    cfg <- yaml::read_yaml(f)
+    start_lab <- if (is.null(cfg$start_time)) "?" else cfg$start_time
+    end_lab <- if (is.null(cfg$end_time)) "?" else cfg$end_time
+    list(
+      file = basename(f),
+      countries_name = cfg$countries_name,
+      countries_code = cfg$countries,
+      period_label = stringr::str_glue("{start_lab} to {end_lab}"),
+      table = flatten_config(cfg)
+    )
+  })
+}
+
+# Named list of config tables (one per matching config file/period) for a
+# single country value as it appears in the draws data (mai_admin_case_draws$country
+# etc.) -- matched against either countries_name or countries_code so this
+# works whichever convention that column turns out to use.
+get_country_config_tables <- function(config_catalog, cty) {
+  cty_chr <- as.character(cty)
+  matches <- purrr::keep(config_catalog, function(x) {
+    identical(as.character(x$countries_name), cty_chr) || identical(as.character(x$countries_code), cty_chr)
+  })
+  if (length(matches) == 0) return(list())
+  stats::setNames(
+    purrr::map(matches, "table"),
+    purrr::map_chr(matches, ~ stringr::str_glue("{.x$file} ({.x$period_label})"))
+  )
+}
+
+
+# ---- Scaling-step validation checks, filtered to one country --------------
+
+# Re-runs the validation checks restricted to one country, so each country's report
+# shows its own pass/fail table. Every check recomputes a step from its saved inputs:
+#   - By draw index (pairing_mode = index): two stage tables are joined on their shared
+#     columns, including .draw, and a factor on (country, .draw).
+#   - Pairwise: .draw is a combined id that differs between stages, so stage tables are
+#     joined on the shared key and lineage columns (case_draw, p_u5_draw, ...) instead,
+#     and a factor on its lineage column = the factor's original draw (.src_draw).
+run_scaling_checks <- function(cty, run_settings, mai_admin_case_draws, med_sCh,
+                               age_severity_pieces, med_mild, med_severe, all_mild,
+                               all_severe, all_sCh, all_cCh, prop_conf_draws, p_u5_draws,
+                               care_seek_mild, care_seek_severe) {
+
+  pairwise <- identical(run_settings$pairing$pairing_mode, "pairwise")
+  filt <- function(df) if ("country" %in% names(df)) dplyr::filter(df, country == cty) else df
+
+  before <- filt(mai_admin_case_draws); sCh <- filt(med_sCh); pieces <- filt(age_severity_pieces)
+  mild <- filt(med_mild); sev <- filt(med_severe); a_mild <- filt(all_mild); a_sev <- filt(all_severe)
+  a_sCh <- filt(all_sCh); final <- filt(all_cCh)
+
+  log <- list()
+  check <- function(desc, ok) {
+    ok <- isTRUE(ok)
+    message(if (ok) "PASS -- " else "FAIL -- ", "[", cty, "] ", desc)
+    log[[length(log) + 1]] <<- tibble::tibble(check = desc, pass = ok)
+    invisible(ok)
+  }
+
+  if (nrow(before) == 0) {
+    check("no rows for this country in mai_admin_case_draws -- skipping remaining checks", FALSE)
+    return(dplyr::bind_rows(log))
+  }
+
+  # columns that identify a row in both tables (key + lineage columns; .draw only by index)
+  stage_keys <- function(a, b) {
+    k <- setdiff(intersect(names(a), names(b)), taxdat::SCALING_VALUE_COLS)
+    if (pairwise) setdiff(k, ".draw") else k
+  }
+
+  # tables built in the same step share .draw (and the same rows), also in pairwise mode
+  same_step_keys <- function(a, b) setdiff(intersect(names(a), names(b)), taxdat::SCALING_VALUE_COLS)
+
+  # the factor table keyed to a stage table's lineage column (pairwise) or .draw (index)
+  factor_keyed <- function(factor_df, factor_col, lineage_col) {
+    by_country <- "country" %in% names(factor_df)
+    if (pairwise) {
+      f <- factor_df %>%
+        dplyr::select(dplyr::any_of("country"), !!lineage_col := .src_draw, factor = dplyr::all_of(factor_col))
+      keys <- c(if (by_country) "country", lineage_col)
+    } else {
+      f <- factor_df %>%
+        dplyr::select(dplyr::any_of("country"), .draw, factor = dplyr::all_of(factor_col))
+      keys <- c(if (by_country) "country", ".draw")
+    }
+    list(table = dplyr::distinct(f), keys = keys)
+  }
+
+  # after = before * factor (or / factor when invert = TRUE), row by row
+  check_factor_step <- function(bef, before_col, aft, after_col, factor_df, factor_col, lineage_col,
+                                label, invert = FALSE) {
+    keys <- stage_keys(bef, aft)
+    fk <- factor_keyed(factor_df, factor_col, lineage_col)
+    comb <- dplyr::inner_join(
+        bef %>% dplyr::select(dplyr::all_of(keys), before = dplyr::all_of(before_col)),
+        aft %>% dplyr::select(dplyr::all_of(keys), value_after = dplyr::all_of(after_col),
+                              dplyr::any_of(lineage_col)),
+        by = keys) %>%
+      dplyr::inner_join(fk$table, by = fk$keys) %>%
+      dplyr::filter(before > 0) %>%
+      dplyr::mutate(observed_ratio = value_after / before,
+                    expected = if (invert) 1 / factor else factor)
+    if (nrow(comb) == 0) {
+      check(paste0(label, ": no rows to compare"), FALSE)
+      return(invisible(NULL))
+    }
+    max_diff <- max(abs(comb$observed_ratio - comb$expected), na.rm = TRUE)
+    check(sprintf("%-30s ratio range: [%.6f, %.6f]  |  max |diff|: %.2e",
+                  label, min(comb$observed_ratio), max(comb$observed_ratio), max_diff),
+          max_diff <= 1e-6)
+    invisible(comb)
+  }
+
+  # step 01
+  if (nrow(before) == nrow(sCh)) {
+    r1 <- dplyr::tibble(before = before$admin_cases, after = sCh$med_sCh) %>% dplyr::filter(before > 0)
+    expected <- 1 / run_settings$reporting_ratio
+    check(sprintf("%-30s ratio range: [%.6f, %.6f]  (expect %.6f = 1 / proportion reported %.4f, %s)",
+                  "01 med_sCh (÷ proportion reported)", min(r1$after / r1$before), max(r1$after / r1$before),
+                  expected, run_settings$reporting_ratio, run_settings$reporting_scenario),
+          max(abs(r1$after / r1$before - expected)) <= 1e-6)
+  } else {
+    check("01 med_sCh: row counts differ from mai_admin_case_draws", FALSE)
+  }
+
+  # step 02: the four pieces add up to med_sCh, and reproduce p_u5 and the severity values
+  piece_total <- pieces %>%
+    dplyr::mutate(piece_sum = u5_mild + u5_severe + o5_mild + o5_severe,
+                  u5_share = (u5_mild + u5_severe) / piece_sum)
+  keys02 <- stage_keys(piece_total, sCh)
+  j02 <- dplyr::inner_join(piece_total %>% dplyr::select(dplyr::all_of(keys02), piece_sum),
+                           sCh %>% dplyr::select(dplyr::all_of(keys02), med_sCh), by = keys02)
+  check(sprintf("%-30s max |sum of 4 pieces - med_sCh|: %.2e (%d rows)", "02 four pieces sum",
+                max(abs(j02$piece_sum - j02$med_sCh)), nrow(j02)),
+        nrow(j02) == nrow(pieces) && max(abs(j02$piece_sum - j02$med_sCh)) <= 1e-6 * max(1, max(j02$med_sCh)))
+
+  fk02 <- factor_keyed(p_u5_draws, "p_u5", "p_u5_draw")
+  j_p <- piece_total %>%
+    dplyr::filter(piece_sum > 0) %>%
+    dplyr::inner_join(fk02$table, by = fk02$keys)
+  check(sprintf("%-30s max |under-5 share - p_u5|: %.2e", "02 age split (p_u5)",
+                max(abs(j_p$u5_share - j_p$factor))),
+        nrow(j_p) > 0 && max(abs(j_p$u5_share - j_p$factor)) <= 1e-6)
+
+  sev_u5_obs <- pieces %>% dplyr::filter(u5_mild + u5_severe > 0) %>%
+    dplyr::summarise(lo = min(u5_severe / (u5_mild + u5_severe)), hi = max(u5_severe / (u5_mild + u5_severe)))
+  sev_o5_obs <- pieces %>% dplyr::filter(o5_mild + o5_severe > 0) %>%
+    dplyr::summarise(lo = min(o5_severe / (o5_mild + o5_severe)), hi = max(o5_severe / (o5_mild + o5_severe)))
+  check(sprintf("%-30s severe share under 5: [%.4f, %.4f] (expect %.4f); 5+: [%.4f, %.4f] (expect %.4f)",
+                "02 severity split", sev_u5_obs$lo, sev_u5_obs$hi, run_settings$severity_scalars$severity_u5,
+                sev_o5_obs$lo, sev_o5_obs$hi, run_settings$severity_scalars$severity_o5),
+        max(abs(c(sev_u5_obs$lo, sev_u5_obs$hi) - run_settings$severity_scalars$severity_u5)) <= 1e-6 &&
+          max(abs(c(sev_o5_obs$lo, sev_o5_obs$hi) - run_settings$severity_scalars$severity_o5)) <= 1e-6)
+
+  k_ms <- same_step_keys(mild, sev)
+  j_ms <- dplyr::inner_join(mild %>% dplyr::select(dplyr::all_of(k_ms), med_mild),
+                            sev %>% dplyr::select(dplyr::all_of(k_ms), med_severe), by = k_ms)
+  k_ms2 <- stage_keys(j_ms, sCh)
+  j_ms <- dplyr::inner_join(j_ms, sCh %>% dplyr::select(dplyr::all_of(k_ms2), med_sCh), by = k_ms2)
+  check(sprintf("%-30s max |med_mild + med_severe - med_sCh|: %.2e", "02 mild + severe",
+                max(abs(j_ms$med_mild + j_ms$med_severe - j_ms$med_sCh))),
+        nrow(j_ms) > 0 && max(abs(j_ms$med_mild + j_ms$med_severe - j_ms$med_sCh)) <= 1e-6 * max(1, max(j_ms$med_sCh)))
+
+  # step 03
+  check_factor_step(mild, "med_mild", a_mild, "all_mild", care_seek_mild, "care_seeking",
+                    "care_mild_draw", "03 all_mild (÷ care-seeking)", invert = TRUE)
+  check_factor_step(sev, "med_severe", a_sev, "all_severe", care_seek_severe, "care_seeking",
+                    "care_severe_draw", "03 all_severe (÷ care-seeking)", invert = TRUE)
+
+  k_sum <- same_step_keys(a_mild, a_sev)
+  j_sum <- dplyr::inner_join(a_mild %>% dplyr::select(dplyr::all_of(k_sum), all_mild),
+                             a_sev %>% dplyr::select(dplyr::all_of(k_sum), all_severe), by = k_sum)
+  k_sum2 <- same_step_keys(j_sum, a_sCh)
+  j_sum <- dplyr::inner_join(j_sum, a_sCh %>% dplyr::select(dplyr::all_of(k_sum2), all_sCh), by = k_sum2)
+  check(sprintf("%-30s max |all_sCh - (mild + severe)|: %.2e (%d rows)", "03 all_sCh (sum)",
+                max(abs(j_sum$all_sCh - (j_sum$all_mild + j_sum$all_severe))), nrow(j_sum)),
+        nrow(j_sum) == nrow(a_sCh) &&
+          max(abs(j_sum$all_sCh - (j_sum$all_mild + j_sum$all_severe))) <= 1e-6 * max(1, max(j_sum$all_sCh)))
+
+  # step 04
+  check_factor_step(a_sCh, "all_sCh", final, "all_cCh", prop_conf_draws, "prop_conf",
+                    "positivity_draw", "04 all_cCh (x proportion confirmed)")
+
+  dplyr::bind_rows(log)
+}
+
+
+# ---- Figures, filtered to one country --------------------------------------
+
+# Names of the steps of the scaling chain, matching the pipeline's terminology (sCh =
+# suspected cholera, cCh = confirmed cholera). Used only to build plot/facet labels (funnel
+# x-axis, all-steps map titles via short_label(), density facets) -- the data columns are
+# untouched.
+SCALING_STEP_NAMES <- c(
+  admin_cases = "reported sCh",
+  med_sCh     = "med attended sCh",
+  med_mild    = "med attended mild sCh",
+  med_severe  = "med attended severe sCh",
+  all_mild    = "all mild sCh",
+  all_severe  = "all severe sCh",
+  all_sCh     = "all sCh",
+  all_cCh     = "all cCh"
+)
+
+# The steps of the chain, in order: draws table, value column, label
+scaling_steps <- function(mai_admin_case_draws, med_sCh, med_mild, med_severe, all_mild,
+                          all_severe, all_sCh, all_cCh) {
+  nm <- SCALING_STEP_NAMES
+  list(
+    list(df = mai_admin_case_draws, col = "admin_cases", label = stringr::str_glue("1. {nm[['admin_cases']]}")),
+    list(df = med_sCh,    col = "med_sCh",    label = stringr::str_glue("2. {nm[['med_sCh']]} (÷proportion reported)")),
+    list(df = med_mild,   col = "med_mild",   label = stringr::str_glue("3a. {nm[['med_mild']]} (age, severity split)")),
+    list(df = med_severe, col = "med_severe", label = stringr::str_glue("3b. {nm[['med_severe']]} (age, severity split)")),
+    list(df = all_mild,   col = "all_mild",   label = stringr::str_glue("4a. {nm[['all_mild']]} (÷care_seek)")),
+    list(df = all_severe, col = "all_severe", label = stringr::str_glue("4b. {nm[['all_severe']]} (÷care_seek)")),
+    list(df = all_sCh,    col = "all_sCh",    label = stringr::str_glue("4c. {nm[['all_sCh']]} (mild + severe)")),
+    list(df = all_cCh,    col = "all_cCh",    label = stringr::str_glue("5. {nm[['all_cCh']]} (x proportion confirmed, final)"))
+  )
+}
+
+# Funnel: mean (+95% draw interval) total cases at each step of the chain, broken out by
+# admin level and time period -- i.e. summed over admin UNITS within a given
+# (admin_level, period), per draw. .draw is consistent within every table, in both modes.
+build_step_summary <- function(cty, steps) {
+  purrr::map_dfr(steps, function(s) {
+    df <- dplyr::filter(s$df, country == cty)
+    if (nrow(df) == 0) {
+      return(tibble::tibble(step = s$label, admin_level = NA_character_, period = NA_character_,
+                            mean = NA_real_, median = NA_real_, q025 = NA_real_, q975 = NA_real_))
+    }
+    df %>%
+      add_period_label() %>%
+      dplyr::group_by(admin_level, period, .draw) %>%
+      dplyr::summarise(total = sum(.data[[s$col]], na.rm = TRUE), .groups = "drop") %>%
+      dplyr::group_by(admin_level, period) %>%
+      dplyr::summarise(mean = mean(total), median = stats::median(total), q025 = stats::quantile(total, 0.025),
+                       q975 = stats::quantile(total, 0.975), .groups = "drop") %>%
+      dplyr::mutate(step = s$label, .before = 1)
+  })
+}
+
+# The four age-severity pieces of step 02: mean (+95% interval) total per admin level and period
+build_age_severity_summary <- function(cty, age_severity_pieces) {
+  piece_cols <- c("u5_mild", "u5_severe", "o5_mild", "o5_severe")
+  piece_labels <- c(u5_mild = "under 5, mild", u5_severe = "under 5, moderate-to-severe",
+                    o5_mild = "5 and over, mild", o5_severe = "5 and over, moderate-to-severe")
+  df <- dplyr::filter(age_severity_pieces, country == cty)
+  if (nrow(df) == 0) return(tibble::tibble())
+  df %>%
+    add_period_label() %>%
+    dplyr::group_by(admin_level, period, .draw) %>%
+    dplyr::summarise(dplyr::across(dplyr::all_of(piece_cols), ~ sum(.x, na.rm = TRUE)), .groups = "drop") %>%
+    tidyr::pivot_longer(dplyr::all_of(piece_cols), names_to = "piece", values_to = "total") %>%
+    dplyr::group_by(admin_level, period, piece) %>%
+    dplyr::summarise(mean = mean(total), median = stats::median(total), q025 = stats::quantile(total, 0.025),
+                     q975 = stats::quantile(total, 0.975), .groups = "drop") %>%
+    dplyr::mutate(piece = factor(piece_labels[piece], levels = piece_labels))
+}
+
+# Net effect: one scatterplot's worth of data per admin level, one point per
+# (location_period_id, draw) combination: the raw admin_cases draw against the final all_cCh
+# that was built from it. By index the two share .draw; pairwise, all_cCh points back to its
+# raw draw through the case_draw lineage column.
+build_net_effect_by_admin_level <- function(cty, mai_admin_case_draws, all_cCh) {
+  before_cty <- mai_admin_case_draws %>% dplyr::filter(country == cty)
+  after_cty  <- all_cCh %>% dplyr::filter(country == cty)
+
+  period_cols <- intersect(c("period_start", "period_end"), names(before_cty))
+  unit_cols <- c("location_period_id", "admin_level", period_cols)
+  before_sel <- before_cty %>% dplyr::select(dplyr::all_of(unit_cols), .draw, admin_cases)
+
+  if ("case_draw" %in% names(after_cty)) {
+    after_sel <- after_cty %>% dplyr::select(dplyr::all_of(unit_cols), .draw = case_draw, all_cCh)
+  } else {
+    after_sel <- after_cty %>% dplyr::select(dplyr::all_of(unit_cols), .draw, all_cCh)
+  }
+
+  joined <- dplyr::inner_join(before_sel, after_sel, by = c(unit_cols, ".draw"),
+                              relationship = "many-to-many") %>%
+    add_period_label()
+
+  admin_levels <- sort(unique(joined$admin_level))
+  purrr::map(admin_levels, ~ dplyr::filter(joined, admin_level == .x)) %>%
+    stats::setNames(admin_levels)
+}
+
+# Density plots of admin_cases (raw input) vs. all_cCh (final output), one
+# plot per (admin_level x time period) combination present for this country
+# Named list, keyed "<level> -- <period>", in a stable sorted
+# order so the report renders them consistently.
+build_density_plots <- function(cty, mai_admin_case_draws, all_cCh) {
+  before_cty <- mai_admin_case_draws %>% dplyr::filter(country == cty)
+  after_cty  <- all_cCh %>% dplyr::filter(country == cty)
+
+  has_periods <- "period_start" %in% names(before_cty) && "period_end" %in% names(before_cty)
+  periods <- if (has_periods) {
+    before_cty %>% dplyr::distinct(period_start, period_end) %>%
+      dplyr::mutate(period = stringr::str_glue("{period_start}–{period_end}")) %>%
+      dplyr::arrange(period_start)
+  } else {
+    tibble::tibble(period_start = NA, period_end = NA, period = "all")
+  }
+
+  admin_levels <- sort(unique(before_cty$admin_level))
+
+  plots <- list()
+  for (lvl in admin_levels) {
+    for (i in seq_len(nrow(periods))) {
+      p_start <- periods$period_start[i]; p_end <- periods$period_end[i]; p_label <- periods$period[i]
+
+      b <- before_cty %>% dplyr::filter(admin_level == lvl)
+      a <- after_cty  %>% dplyr::filter(admin_level == lvl)
+      if (has_periods) {
+        b <- b %>% dplyr::filter(period_start == p_start, period_end == p_end)
+        a <- a %>% dplyr::filter(period_start == p_start, period_end == p_end)
+      }
+      if (nrow(b) == 0 || nrow(a) == 0) next
+
+      density_df <- dplyr::bind_rows(
+        b %>% dplyr::transmute(value = admin_cases, stage = stringr::str_glue("1. {SCALING_STEP_NAMES[['admin_cases']]} (raw input)")),
+        a %>% dplyr::transmute(value = all_cCh,     stage = stringr::str_glue("2. {SCALING_STEP_NAMES[['all_cCh']]} (final output)"))
+      )
+
+      key <- stringr::str_glue("{lvl} — {p_label}")
+      plots[[key]] <- ggplot2::ggplot(density_df, ggplot2::aes(x = value, fill = stage)) +
+        ggplot2::geom_density(alpha = 0.6, color = NA) +
+        ggplot2::facet_wrap(~stage, ncol = 1, scales = "free_y") +
+        ggplot2::labs(title = stringr::str_glue("{cty} — {lvl} — {p_label}"),
+                      x = "Mean cases per admin-unit draw", y = "Density") +
+        ggplot2::theme_minimal() + ggplot2::theme(legend.position = "none")
+    }
+  }
+  plots
+}
+
+
+
+# Scale factors used: scalars + density plots of every draw-level input
+
+# The single numbers of the run (from the config, not draws): reporting scenario and proportion
+# reported, the two severity proportions, the draw matching mode and the positivity settings.
+build_scalar_table <- function(run_settings) {
+  p <- run_settings$pairing
+  tibble::tibble(
+    Setting = c("reporting scenario", "proportion reported", "moderate-to-severe proportion, under 5",
+                "moderate-to-severe proportion, 5 and over", "draw matching",
+                if (identical(p$pairing_mode, "pairwise"))
+                  c("pairwise draws per input", "pairwise cap on combined draws", "pairwise cap on rows"),
+                "positivity test type", "positivity covariate (summary of pbar_c)", "positivity fallback rule",
+                "countries using the age fallback (epidemic class)",
+                "countries using the positivity fallback"),
+    Value = c(run_settings$reporting_scenario, run_settings$reporting_ratio,
+              run_settings$severity_scalars$severity_u5, run_settings$severity_scalars$severity_o5,
+              p$pairing_mode,
+              if (identical(p$pairing_mode, "pairwise")) c(p$n_draws, p$max_pairs, p$max_rows),
+              run_settings$positivity_settings$test_type, run_settings$positivity_settings$covariate_summary,
+              run_settings$positivity_settings$fallback,
+              paste(run_settings$missing_age_countries, collapse = ", "),
+              paste(run_settings$missing_positivity_countries, collapse = ", "))
+  ) %>% dplyr::mutate(Value = as.character(Value)) %>%
+    dplyr::bind_rows(build_fit_rows(run_settings))
+}
+
+# Which Bayesian model fits the run used: fit date and fingerprint (runs saved before this
+# record existed have none)
+build_fit_rows <- function(run_settings) {
+  f <- run_settings$fits_used
+  if (is.null(f)) return(NULL)
+  tibble::tibble(
+    Setting = paste0("fit used: ", f$model),
+    Value = paste0(dplyr::coalesce(f$fitted_at, "missing"), " (fingerprint ",
+                   dplyr::coalesce(substr(f$signature, 1, 8), "none"), ")"))
+}
+
+# Picks the first column in df that isn't one of the known key/index columns
+# -- used where a draws tibble's value column name isn't confirmed (p_u5_draws'
+# own column, specifically), so we pick defensively rather than hardcode a
+# guess that might not match.
+pick_value_col <- function(df, exclude = c("country", ".draw")) {
+  candidates <- setdiff(names(df), exclude)
+  if (length(candidates) == 0) {
+    stop("pick_value_col(): no candidate value column (all of ",
+         paste(names(df), collapse = ", "), " are in the exclude list)")
+  }
+  candidates[[1]]
+}
+
+# One density plot of a single draw-level column. Returns NULL (rather than
+# erroring) on an empty input, so a missing/empty factor just drops out of
+# the report instead of failing the whole render.
+build_one_density_plot <- function(df, value_col, title, fill = "#4472C4") {
+  if (nrow(df) == 0 || !(value_col %in% names(df))) return(NULL)
+  ggplot2::ggplot(df, ggplot2::aes(x = .data[[value_col]])) +
+    ggplot2::geom_density(fill = fill, alpha = 0.6, color = NA) +
+    ggplot2::labs(title = title, x = value_col, y = "Density") +
+    ggplot2::theme_minimal()
+}
+
+# Density plots for the global (non-country) draw-level scaling inputs -- the two
+# care-seeking proportions (Wiens et al. 2025). They have no "country" column and are shared
+# by every country, so one set of plots covers the whole report.
+build_global_factor_density_plots <- function(care_seek_mild, care_seek_severe) {
+  plots <- list(
+    "Care-seeking, mild (care_seek_mild)" =
+      build_one_density_plot(care_seek_mild, "care_seeking", "Care-seeking proportion — mild"),
+    "Care-seeking, severe (care_seek_severe)" =
+      build_one_density_plot(care_seek_severe, "care_seeking", "Care-seeking proportion — severe")
+  )
+  purrr::compact(plots)
+}
+
+# Density plots for the country-specific draw-level inputs, filtered to one country: the
+# proportion of cases under 5 (p_u5, Model 2) and the proportion confirmed (country test
+# positivity, new model).
+build_country_factor_density_plots <- function(cty, p_u5_draws, prop_conf_draws) {
+  plots <- list()
+
+  p_u5_cty <- if ("country" %in% names(p_u5_draws)) dplyr::filter(p_u5_draws, country == cty) else p_u5_draws
+  if (nrow(p_u5_cty) > 0) {
+    plots[["Proportion of cases under 5 (p_u5_draws)"]] <-
+      build_one_density_plot(p_u5_cty, "p_u5", stringr::str_glue("{cty} — proportion under 5"))
+  }
+
+  conf_cty <- if ("country" %in% names(prop_conf_draws)) dplyr::filter(prop_conf_draws, country == cty) else prop_conf_draws
+  if (nrow(conf_cty) > 0) {
+    plots[["Proportion confirmed, test positivity (prop_conf_draws)"]] <-
+      build_one_density_plot(conf_cty, "prop_conf", stringr::str_glue("{cty} — proportion confirmed"))
+  }
+
+  purrr::compact(plots)
+}
+
+
+# ---- Maps: per-admin-level choropleths, filtered to one country -----------
+#
+# one choropleth per admin level, country borders
+# + optional lakes for geographic context, taxdat's own "cases" color scale
+# and map_theme()
+
+GEO_KEY <- c("country", "location_period_id", "admin_level")
+
+
+prep_admin_sf <- function(cty, admin_sf) {
+  admin_sf %>%
+    dplyr::filter(country == cty) %>%
+    dplyr::distinct(dplyr::across(dplyr::all_of(GEO_KEY)), .keep_all = TRUE) %>%
+    dplyr::select(dplyr::all_of(GEO_KEY))
+}
+
+# Mean per admin unit for ONE stage/step, kept long (not pivoted wide) so
+# multiple stages can be dplyr::bind_rows()'d together before the geometry
+# join -- this is the per-admin-unit analogue of build_step_summary()'s
+# per-country totals above.
+summarise_admin_draws <- function(draws_df, cty, col, stage_label) {
+  id_cols <- intersect(c("country", "location_period_id", "admin_level",
+                         "period_start", "period_end"), names(draws_df))
+  draws_df %>%
+    dplyr::filter(country == cty) %>%
+    dplyr::group_by(dplyr::across(dplyr::all_of(id_cols))) %>%
+    dplyr::summarise(mean_cases = mean(.data[[col]], na.rm = TRUE), .groups = "drop") %>%
+    dplyr::mutate(stage = stage_label)
+}
+
+add_period_label <- function(df) {
+  if (all(c("period_start", "period_end") %in% names(df))) {
+    df %>% dplyr::mutate(period = stringr::str_glue("{period_start}–{period_end}"))
+  } else {
+    df %>% dplyr::mutate(period = "all")
+  }
+}
+
+# admin_cases (before) vs. all_cCh (after), joined to this country's
+# geometry -- one row per (admin unit, period, stage).
+build_before_after_sf <- function(cty, admin_sf, mai_admin_case_draws, all_cCh) {
+  admin_sf_cty <- prep_admin_sf(cty, admin_sf)
+  before_after <- dplyr::bind_rows(
+    summarise_admin_draws(mai_admin_case_draws, cty, "admin_cases", "1. Before scaling (admin_cases)"),
+    summarise_admin_draws(all_cCh,              cty, "all_cCh",    "2. After scaling (all_cCh)")
+  ) %>% add_period_label()
+  admin_sf_cty %>% dplyr::inner_join(before_after, by = GEO_KEY)
+}
+
+# All steps of the scaling chain, joined to this country's geometry -- the same steps as
+# build_step_summary() above, but per admin unit instead of summed to one country-level
+# total per draw, so each step can be mapped.
+build_all_steps_sf <- function(cty, admin_sf, steps) {
+  admin_sf_cty <- prep_admin_sf(cty, admin_sf)
+  all_steps <- purrr::map_dfr(steps, ~ summarise_admin_draws(.x$df, cty, .x$col, .x$label)) %>%
+    add_period_label()
+  admin_sf_cty %>% dplyr::inner_join(all_steps, by = GEO_KEY)
+}
+
+# One admin-level, one stage/step choropleth. taxdat::color_scale(type = "cases")
+# keeps the package's censoring rule (limits = c(1, NA), oob = censor),
+# a mean under 1 case renders as "no data" gray
+plot_admin_level_map <- function(sf_obj, all_countries_sf, lakes_sf = NULL, fill_var, title = NULL,
+                                  shared_limits = NULL, legend_text_size = 6,
+                                  legend_key_width = 0.35, legend_key_height = 0.7,
+                                  legend_barwidth = NULL, legend_barheight = NULL,
+                                  title_size = 9, legend_direction = "vertical",
+                                  legend_position = "right") {
+  if (nrow(sf_obj) == 0) return(NULL)
+  bbox <- sf::st_bbox(sf_obj)
+  pad_x <- max(diff(bbox[c("xmin", "xmax")]) * 0.08, 1e-3)
+  pad_y <- max(diff(bbox[c("ymin", "ymax")]) * 0.08, 1e-3)
+
+  fill_scale <- if (is.null(shared_limits)) {
+    taxdat::color_scale(type = "cases", use_case = "ggplot map", use_log = FALSE)
+  } else {
+    ggplot2::scale_fill_gradientn(
+      colours = c("#FFFFFF", "#FED98E", "#FE9929", "#D95F0E", "#993404"),
+      limits = shared_limits, oob = scales::censor, na.value = "lightgray",
+      breaks = scales::breaks_pretty(n = 3), labels = scales::label_comma(),
+      guide = ggplot2::guide_colorbar(frame.colour = "black", ticks.colour = "black",
+                                      barwidth = legend_barwidth, barheight = legend_barheight,
+                                      direction = legend_direction,
+                                      title.position = if (legend_direction == "horizontal") "top" else "right"))
+  }
+
+  p <- sf_obj %>%
+    ggplot2::ggplot(ggplot2::aes(fill = !!rlang::sym(fill_var))) +
+    ggplot2::geom_sf(data = all_countries_sf, inherit.aes = FALSE,
+                     lwd = 0, alpha = 1, fill = taxdat:::color_run_intended()) +
+    {
+      if (!is.null(lakes_sf)) {
+        ggplot2::geom_sf(inherit.aes = FALSE, data = lakes_sf,
+                         fill = taxdat:::color_lake_fill(), color = taxdat:::color_lake_border(),
+                         lwd = .06, alpha = 1)
+      }
+    } +
+    ggplot2::geom_sf(lwd = 0.03, color = "white") +
+    ggplot2::geom_sf(data = all_countries_sf, inherit.aes = FALSE,
+                     lwd = .3, color = "black", alpha = 0) +
+    fill_scale +
+    ggplot2::coord_sf(xlim = c(bbox["xmin"] - pad_x, bbox["xmax"] + pad_x),
+                      ylim = c(bbox["ymin"] - pad_y, bbox["ymax"] + pad_y)) +
+    taxdat::map_theme() +
+    ggplot2::theme(panel.border = ggplot2::element_blank(),
+                   plot.title = ggplot2::element_text(size = title_size, face = "plain", hjust = 0),
+                   legend.position = legend_position,
+                   legend.title = ggplot2::element_blank(),
+                   legend.text = ggplot2::element_text(size = legend_text_size),
+                   legend.key.width = ggplot2::unit(legend_key_width, "lines"),
+                   legend.key.height = ggplot2::unit(legend_key_height, "lines"))
+  if (!is.null(title)) p <- p + ggplot2::labs(title = stringr::str_wrap(title, width = 18))
+  p
+}
+
+short_label <- function(label) {
+  label %>%
+    stringr::str_remove("^[0-9]+[a-z]?\\.\\s*") %>%
+    stringr::str_remove("\\s*\\([^)]*\\)\\s*$")
+}
+
+# Before/after, side by side (patchwork), one combined figure per admin level
+build_before_after_maps <- function(before_after_sf, admin_levels, all_country_sf, lakes_sf) {
+  if (nrow(before_after_sf) == 0) return(list())
+  n_periods <- dplyr::n_distinct(before_after_sf$period)
+  maps <- purrr::map(admin_levels, function(lvl) {
+    lvl_sf <- before_after_sf %>% dplyr::filter(admin_level == lvl)
+    if (nrow(lvl_sf) == 0) return(NULL)
+    build_one <- function(stage_label) {
+      stage_sf <- lvl_sf %>% dplyr::filter(stage == stage_label)
+      p <- plot_admin_level_map(stage_sf, all_country_sf, lakes_sf,
+                                fill_var = "mean_cases", title = short_label(stage_label))
+      if (!is.null(p) && n_periods > 1) p <- p + ggplot2::facet_wrap(~period)
+      p
+    }
+    p_before <- build_one("1. Before scaling (admin_cases)")
+    p_after  <- build_one("2. After scaling (all_cCh)")
+    if (is.null(p_before) || is.null(p_after)) return(NULL)
+    patchwork::wrap_plots(p_before, p_after, ncol = 2) +
+      patchwork::plot_annotation(title = stringr::str_glue("Case burden before vs. after scaling — {lvl}"))
+  })
+  purrr::compact(stats::setNames(maps, admin_levels))
+}
+
+# All 8 steps side by side (columns), one row of maps per time period
+build_all_steps_maps <- function(all_steps_sf, admin_levels, all_country_sf, lakes_sf) {
+  if (nrow(all_steps_sf) == 0) return(list())
+  maps <- purrr::map(admin_levels, function(lvl) {
+    lvl_sf <- all_steps_sf %>% dplyr::filter(admin_level == lvl)
+    if (nrow(lvl_sf) == 0) return(NULL)
+    steps <- unique(lvl_sf$stage)
+    periods <- sort(unique(lvl_sf$period))
+
+    shared_limits <- c(max(1, min(lvl_sf$mean_cases, na.rm = TRUE)),
+                        max(lvl_sf$mean_cases, na.rm = TRUE))
+
+    row_plots <- purrr::map(periods, function(per) {
+      step_plots <- purrr::map(steps, function(st) {
+        cell_sf <- lvl_sf %>% dplyr::filter(stage == st, period == per)
+        plot_admin_level_map(cell_sf, all_country_sf, lakes_sf, fill_var = "mean_cases",
+                             title = short_label(st), shared_limits = shared_limits,
+                             legend_text_size = 20, legend_key_width = 2, legend_key_height = 4,
+                             legend_barwidth = grid::unit(12, "cm"), legend_barheight = grid::unit(1.5, "cm"),
+                             title_size = 22, legend_direction = "horizontal", legend_position = "bottom")
+      })
+      step_plots <- purrr::compact(step_plots)
+      if (length(step_plots) == 0) return(NULL)
+      patchwork::wrap_plots(step_plots, ncol = length(step_plots)) +
+        patchwork::plot_layout(guides = "collect") +
+        patchwork::plot_annotation(title = stringr::str_glue("Period: {per}"),
+                                   theme = ggplot2::theme(plot.title = ggplot2::element_text(size = 26, face = "bold")))
+    })
+    row_plots <- purrr::compact(row_plots)
+    if (length(row_plots) == 0) return(NULL)
+
+    patchwork::wrap_plots(row_plots, ncol = 1) +
+      patchwork::plot_layout(guides = "collect") +
+      patchwork::plot_annotation(title = stringr::str_glue("All scaling steps, by time period — {lvl}"),
+                                 theme = ggplot2::theme(plot.title = ggplot2::element_text(size = 30, face = "bold")))
+  })
+  purrr::compact(stats::setNames(maps, admin_levels))
+}
+```
+
+```{r helpers-deaths, include=TRUE}
+# All the helper functions for the report
+
+# ---- Config settings -------------------------------------------------------
+
+# Recursively flattens a parsed YAML list (nested blocks like stan:, scaling:,
+# file_names: included) into a two-column Setting/Value tibble, so "every
+# config setting" ends up visible in the report, not just top-level scalars.
+# A vector value (e.g. summary_admin_levels: [0, 1, 2]) is collapsed to a
+# single comma-separated string rather than one row per element.
+
+# Reads every *.yml/*.yaml in config_dir once and flattens each into a
+# Setting/Value table, keeping both the human-readable countries_name (e.g.
+# "BDI") and the raw countries code (e.g. "2") from each file, since it is
+# not certain from these scripts alone which one the draws' own "country"
+# column holds -- get_country_config_tables() below matches against either.
+
+# Named list of config tables (one per matching config file/period) for a
+# single country value as it appears in the draws data (mai_admin_case_draws$country
+# etc.) -- matched against either countries_name or countries_code so this
+# works whichever convention that column turns out to use.
+
+
+# ---- Funnel: med_sCh -> facility deaths -> total deaths ----------------
+
+
+# Mean (+95% draw interval) total at each step, summed over admin units within each
+# (admin_level, period), per draw. The tables carry their own .draw, which is consistent
+# within a table in both matching modes.
+build_deaths_funnel <- function(cty, med_sCh, deaths_all) {
+  steps <- list(
+    list(df = med_sCh, col = "med_sCh", label = "1. med attended sCh (step 01)"),
+    list(df = deaths_all, col = "facility_deaths", label = "2. facility deaths (x CFR)"),
+    list(df = deaths_all, col = "total_deaths", label = "3. total deaths (÷ facility proportion)"),
+    list(df = deaths_all, col = "community_deaths", label = "4. community deaths (total − facility)")
+  )
+  purrr::map_dfr(steps, function(s) {
+    df <- dplyr::filter(s$df, country == cty)
+    if (nrow(df) == 0) return(tibble::tibble())
+    df %>%
+      add_period_label() %>%
+      dplyr::group_by(admin_level, period, .draw) %>%
+      dplyr::summarise(total = sum(.data[[s$col]], na.rm = TRUE), .groups = "drop") %>%
+      dplyr::group_by(admin_level, period) %>%
+      dplyr::summarise(mean = mean(total), median = stats::median(total), q025 = stats::quantile(total, 0.025),
+                       q975 = stats::quantile(total, 0.975), .groups = "drop") %>%
+      dplyr::mutate(step = s$label, .before = 1)
+  })
+}
+
+# ---- Validation checks, filtered to one country --------------------------------------
+
+# Each check recomputes a step from its saved inputs. By draw index the tables are joined on
+# their shared columns including .draw; pairwise, .draw is a combined id that differs between
+# steps, so tables are joined on the key and lineage columns, and a factor on its lineage
+# column = the factor's original draw (.src_draw).
+run_deaths_checks <- function(cty, run_settings, med_sCh, facility_deaths, deaths_all,
+                              cfr_draws, facility_prop_draws) {
+
+  pairwise <- identical(run_settings$pairing$pairing_mode, "pairwise")
+  filt <- function(df) dplyr::filter(df, country == cty)
+  sev <- filt(med_sCh); fac <- filt(facility_deaths); all_d <- filt(deaths_all)
+
+  log <- list()
+  check <- function(desc, ok) {
+    ok <- isTRUE(ok)
+    message(if (ok) "PASS -- " else "FAIL -- ", "[", cty, "] ", desc)
+    log[[length(log) + 1]] <<- tibble::tibble(check = desc, pass = ok)
+    invisible(ok)
+  }
+
+  if (nrow(sev) == 0) {
+    check("no rows for this country in med_sCh -- skipping remaining checks", FALSE)
+    return(dplyr::bind_rows(log))
+  }
+
+  stage_keys <- function(a, b) {
+    k <- setdiff(intersect(names(a), names(b)), taxdat::SCALING_VALUE_COLS)
+    if (pairwise) setdiff(k, ".draw") else k
+  }
+  factor_keyed <- function(factor_df, factor_col, lineage_col) {
+    by_country <- "country" %in% names(factor_df)
+    if (pairwise) {
+      f <- factor_df %>%
+        dplyr::select(dplyr::any_of("country"), !!lineage_col := .src_draw, factor = dplyr::all_of(factor_col))
+      keys <- c(if (by_country) "country", lineage_col)
+    } else {
+      f <- factor_df %>% dplyr::select(dplyr::any_of("country"), .draw, factor = dplyr::all_of(factor_col))
+      keys <- c(if (by_country) "country", ".draw")
+    }
+    list(table = dplyr::distinct(f), keys = keys)
+  }
+
+  # step 05: facility_deaths = med_sCh x CFR
+  keys05 <- stage_keys(sev, fac)
+  fk05 <- factor_keyed(cfr_draws, "cfr", "cfr_draw")
+  c05 <- dplyr::inner_join(
+      sev %>% dplyr::select(dplyr::all_of(keys05), before = med_sCh),
+      fac %>% dplyr::select(dplyr::all_of(keys05), after = facility_deaths, dplyr::any_of("cfr_draw")),
+      by = keys05) %>%
+    dplyr::inner_join(fk05$table, by = fk05$keys) %>%
+    dplyr::filter(before > 0) %>%
+    dplyr::mutate(observed = after / before)
+  check(sprintf("%-34s ratio range: [%.6f, %.6f]  |  max |diff|: %.2e", "05 facility_deaths (x CFR)",
+                min(c05$observed), max(c05$observed), max(abs(c05$observed - c05$factor))),
+        nrow(c05) > 0 && max(abs(c05$observed - c05$factor)) <= 1e-6)
+
+  # step 06: total_deaths = facility_deaths / facility proportion
+  fk06 <- factor_keyed(facility_prop_draws, "facility_prop", "facility_prop_draw")
+  c06 <- all_d %>%
+    dplyr::inner_join(fk06$table, by = fk06$keys) %>%
+    dplyr::filter(total_deaths > 0) %>%
+    dplyr::mutate(observed = facility_deaths / total_deaths)
+  check(sprintf("%-34s ratio range: [%.6f, %.6f]  |  max |diff|: %.2e", "06 total_deaths (÷ facility prop.)",
+                min(c06$observed), max(c06$observed), max(abs(c06$observed - c06$factor))),
+        nrow(c06) > 0 && max(abs(c06$observed - c06$factor)) <= 1e-6)
+
+  check(sprintf("%-34s max |total − facility − community|: %.2e", "06 community = total − facility",
+                max(abs(all_d$total_deaths - all_d$facility_deaths - all_d$community_deaths))),
+        max(abs(all_d$total_deaths - all_d$facility_deaths - all_d$community_deaths)) <= 1e-6 * max(1, max(all_d$total_deaths)))
+
+  check("06 community deaths are never negative", all(all_d$community_deaths >= -1e-9))
+
+  dplyr::bind_rows(log)
+}
+
+# Picks the first column in df that isn't one of the known key/index columns
+# -- used where a draws tibble's value column name isn't confirmed (p_u5_draws'
+# own column, specifically), so we pick defensively rather than hardcode a
+# guess that might not match.
+
+# One density plot of a single draw-level column. Returns NULL (rather than
+# erroring) on an empty input, so a missing/empty factor just drops out of
+# the report instead of failing the whole render.
+
+
+
+build_deaths_scalar_table <- function(run_settings) {
+  p <- run_settings$pairing
+  tibble::tibble(
+    Setting = c("reporting scenario", "draw matching",
+                if (identical(p$pairing_mode, "pairwise"))
+                  c("pairwise draws per input", "pairwise cap on combined draws", "pairwise cap on rows"),
+                "CFR model", "CFR fallback rule", "countries using the CFR fallback",
+                "facility-proportion model", "facility-proportion fallback rule",
+                "countries using the facility-proportion fallback"),
+    Value = c(run_settings$reporting_scenario, p$pairing_mode,
+              if (identical(p$pairing_mode, "pairwise")) c(p$n_draws, p$max_pairs, p$max_rows),
+              run_settings$death_cfg$cfr_model_id, run_settings$death_cfg$cfr_fallback,
+              paste(run_settings$missing_cfr_countries, collapse = ", "),
+              run_settings$death_cfg$facility_model_id, run_settings$death_cfg$facility_prop_fallback,
+              paste(run_settings$missing_facility_countries, collapse = ", "))
+  ) %>% dplyr::mutate(Value = as.character(Value))
+}
+```
+
+```{r helpers-links, include=TRUE}
+# ---- Relationships between steps -----------------------------------------------------------
+# The saved intermediate outputs let every step be plotted against the previous one.
+# chain table = one row per (admin unit, chain row), every step side by side. A chain row is one
+# draw by index; one combined draw (pair) when pairwise. Stage tables are joined on the shared key
+# and lineage columns (.draw only by index), the same joins as the validation checks.
+
+# ratio = TRUE: the step multiplies/divides by a factor, so the mean-ratio line is meaningful.
+# ratio = FALSE: the step adds or subtracts (all mild + all severe, total - facility), no line.
+CASE_LINKS <- tibble::tribble(
+  ~from,        ~to,          ~label,                                                  ~ratio,
+  "admin_cases", "med_sCh",   "01 reported -> med attended (/ proportion reported)",   TRUE,
+  "med_sCh",     "med_mild",  "02 med attended -> mild",                               TRUE,
+  "med_sCh",     "med_severe","02 med attended -> severe",                             TRUE,
+  "med_mild",    "all_mild",  "03 mild -> all mild (/ care-seeking)",                  TRUE,
+  "med_severe",  "all_severe","03 severe -> all severe (/ care-seeking)",              TRUE,
+  "all_mild",    "all_sCh",   "03 all mild -> all sCh (+ severe)",                     FALSE,
+  "all_severe",  "all_sCh",   "03 all severe -> all sCh (+ mild)",                     FALSE,
+  "all_sCh",     "all_cCh",   "04 all sCh -> all cCh (x proportion confirmed)",        TRUE)
+DEATH_LINKS <- tibble::tribble(
+  ~from,             ~to,                ~label,                                              ~ratio,
+  "med_sCh",         "facility_deaths",  "05 med attended -> facility deaths (x CFR)",        TRUE,
+  "facility_deaths", "total_deaths",     "06 facility -> total deaths (/ facility proportion)", TRUE,
+  "total_deaths",    "community_deaths", "06 total -> community deaths (- facility)",         FALSE)
+
+STEP_LABELS <- c(admin_cases = "reported", med_sCh = "med attended", med_mild = "med mild",
+                 med_severe = "med severe", all_mild = "all mild", all_severe = "all severe",
+                 all_sCh = "all sCh", all_cCh = "all cCh", facility_deaths = "facility deaths",
+                 total_deaths = "total deaths", community_deaths = "community deaths")
+
+# Joins stage tables onto a base table. base = last table of the chain. Returns NULL (with a message)
+# when a join would change the number of rows, so a mismatch drops the plot instead of the report.
+build_chain_table <- function(cty, pairwise, base, stages, factors) {
+  filt <- function(df) if ("country" %in% names(df)) dplyr::filter(df, country == cty) else df
+  cur <- filt(base)
+  if (nrow(cur) == 0) return(NULL)
+  n0 <- nrow(cur)
+  chain_keys <- function(a, b) {
+    k <- setdiff(intersect(names(a), names(b)), taxdat::SCALING_VALUE_COLS)
+    if (pairwise) setdiff(k, ".draw") else k
+  }
+  for (s in stages) {
+    st <- filt(s$df)
+    if (pairwise && s$col == "admin_cases") {
+      st <- st %>% dplyr::select(-dplyr::any_of("case_draw")) %>% dplyr::rename(case_draw = .draw)
+    }
+    k <- chain_keys(cur, st)
+    st <- dplyr::distinct(dplyr::select(st, dplyr::all_of(c(k, s$col))))
+    cur <- dplyr::left_join(cur, st, by = k)
+    if (nrow(cur) != n0) { message("chain table: join of ", s$col, " changed the row count, skipped"); return(NULL) }
+  }
+  for (f in factors) {
+    fd <- filt(f$df)
+    if (nrow(fd) == 0) next
+    if (pairwise) {
+      if (!f$lineage %in% names(cur)) next
+      fk <- fd %>% dplyr::select(dplyr::any_of("country"), !!f$lineage := .src_draw, !!f$name := dplyr::all_of(f$col))
+      by <- c(intersect("country", names(fd)), f$lineage)
+    } else {
+      fk <- fd %>% dplyr::select(dplyr::any_of("country"), .draw, !!f$name := dplyr::all_of(f$col))
+      by <- c(intersect("country", names(fd)), ".draw")
+    }
+    cur <- dplyr::left_join(cur, dplyr::distinct(fk), by = by)
+    if (nrow(cur) != n0) { message("chain table: join of factor ", f$name, " changed the row count, skipped"); return(NULL) }
+  }
+  add_period_label(cur)
+}
+
+# Country totals per chain row at one admin level: values summed over units, factors constant per row
+chain_country_totals <- function(chain, level, value_cols, factor_cols) {
+  if (is.null(chain)) return(NULL)
+  chain %>%
+    dplyr::filter(admin_level == level) %>%
+    dplyr::group_by(period, .draw) %>%
+    dplyr::summarise(dplyr::across(dplyr::any_of(value_cols), ~ sum(.x, na.rm = TRUE)),
+                     dplyr::across(dplyr::any_of(factor_cols), ~ dplyr::first(.x)), .groups = "drop")
+}
+
+# Long table of (link, x, y) for a set of links; unit-level data is subsampled to max_points per link
+build_link_data <- function(df, links, max_points = Inf) {
+  if (is.null(df)) return(NULL)
+  links <- dplyr::filter(links, from %in% names(df), to %in% names(df))
+  if (nrow(links) == 0) return(NULL)
+  purrr::pmap_dfr(links, function(from, to, label, ratio) {
+    d <- tibble::tibble(link = label, ratio = ratio, period = df$period, x = df[[from]], y = df[[to]])
+    d <- dplyr::filter(d, is.finite(x), is.finite(y), x > 0 | y > 0)
+    if (nrow(d) > max_points) d <- dplyr::slice_sample(d, n = max_points)
+    d
+  }) %>% dplyr::mutate(link = factor(link, levels = links$label))
+}
+
+plot_step_links <- function(ld, title, subtitle, pseudo_log = FALSE) {
+  if (is.null(ld) || nrow(ld) == 0) return(NULL)
+  slopes <- ld %>%
+    dplyr::filter(ratio) %>%
+    dplyr::group_by(link) %>%
+    dplyr::summarise(slope = sum(y) / sum(x), x_max = max(x), y_max = max(y), .groups = "drop") %>%
+    dplyr::filter(is.finite(slope), slope > 0)
+  # The reference line y = slope * x is computed in data space and then transformed with the axes, so
+  # it is correct on pseudo-log axes too (an abline would be straight in the transformed space).
+  # Its end is cut where it leaves the data range so it does not stretch the free axes.
+  ref_line <- slopes %>%
+    dplyr::group_by(link, slope) %>%
+    dplyr::reframe(x = c(0, exp(seq(log(1e-2), log(max(min(x_max, y_max / slope) * 1.05, 1e-1)), length.out = 400)))) %>%
+    dplyr::mutate(y = slope * x)
+  p <- ggplot2::ggplot(ld, ggplot2::aes(x = x, y = y, color = period)) +
+    ggplot2::geom_point(alpha = 0.35, size = 0.8) +
+    ggplot2::geom_line(data = ref_line, ggplot2::aes(x = x, y = y), linetype = "dashed",
+                       color = "#C0504D", inherit.aes = FALSE) +
+    ggplot2::geom_text(data = slopes, ggplot2::aes(label = sprintf("mean y/x = %.3g", slope)),
+                       x = -Inf, y = Inf, hjust = -0.05, vjust = 1.4, size = 3, color = "#C0504D",
+                       inherit.aes = FALSE) +
+    ggplot2::facet_wrap(~ link, scales = "free", ncol = 2, labeller = ggplot2::label_wrap_gen(55)) +
+    ggplot2::labs(title = title, subtitle = subtitle, x = "previous step", y = "this step", color = NULL) +
+    ggplot2::theme_minimal() +
+    ggplot2::theme(legend.position = if (dplyr::n_distinct(ld$period) > 1) "bottom" else "none")
+  if (pseudo_log) {
+    tr <- scales::pseudo_log_trans(base = 10)
+    # powers of ten inside the range; ordinary breaks when the range is narrow and holds fewer than two
+    pl_breaks <- function(lim) {
+      b <- c(0, 10^(0:ceiling(log10(max(lim, 1)))))
+      inside <- b[b >= min(lim) & b <= max(lim)]
+      if (length(inside) < 2) scales::extended_breaks(n = 4)(lim) else inside
+    }
+    p <- p + ggplot2::scale_x_continuous(trans = tr, breaks = pl_breaks, labels = scales::comma) +
+      ggplot2::scale_y_continuous(trans = tr, breaks = pl_breaks, labels = scales::comma)
+  } else {
+    p <- p + ggplot2::scale_x_continuous(labels = scales::comma) + ggplot2::scale_y_continuous(labels = scales::comma)
+  }
+  p
+}
+
+# Every step against every later step (lower triangle), country totals per chain row, with Spearman rho
+plot_pairs_matrix <- function(df, cols, title) {
+  cols <- intersect(cols, names(df))
+  if (is.null(df) || length(cols) < 2) return(NULL)
+  lab <- STEP_LABELS[cols]
+  cmb <- utils::combn(cols, 2, simplify = FALSE)
+  d <- purrr::map_dfr(cmb, function(p) tibble::tibble(
+    xvar = factor(STEP_LABELS[[p[1]]], levels = lab), yvar = factor(STEP_LABELS[[p[2]]], levels = lab),
+    period = df$period, x = df[[p[1]]], y = df[[p[2]]]))
+  rho <- d %>% dplyr::group_by(xvar, yvar) %>%
+    dplyr::summarise(rho = suppressWarnings(stats::cor(x, y, method = "spearman")), .groups = "drop")
+  ggplot2::ggplot(d, ggplot2::aes(x = x, y = y, color = period)) +
+    ggplot2::geom_point(alpha = 0.35, size = 0.6) +
+    ggplot2::geom_text(data = rho, ggplot2::aes(label = ifelse(is.na(rho), "rho = NA", sprintf("rho = %.2f", rho))),
+                       x = -Inf, y = Inf, hjust = -0.1, vjust = 1.4, size = 3, inherit.aes = FALSE) +
+    ggplot2::facet_grid(yvar ~ xvar, scales = "free") +
+    ggplot2::scale_x_continuous(labels = scales::label_comma()) +
+    ggplot2::scale_y_continuous(labels = scales::label_comma()) +
+    ggplot2::labs(title = title, subtitle = "Country total per draw; column variable on x, row variable on y",
+                  x = NULL, y = NULL, color = NULL) +
+    ggplot2::theme_minimal(base_size = 9) +
+    ggplot2::theme(legend.position = if (dplyr::n_distinct(df$period) > 1) "bottom" else "none",
+                   axis.text.x = ggplot2::element_text(angle = 45, hjust = 1))
+}
+
+# Final outputs against each input draw (country totals per chain row): scatter + Spearman rho table
+build_sensitivity <- function(df, outputs, inputs, input_labels) {
+  outputs <- intersect(outputs, names(df)); inputs <- intersect(inputs, names(df))
+  if (is.null(df) || length(outputs) == 0 || length(inputs) == 0) return(NULL)
+  d <- purrr::map_dfr(outputs, function(o) purrr::map_dfr(inputs, function(i) tibble::tibble(
+    output = STEP_LABELS[[o]], input = input_labels[[i]], period = df$period, x = df[[i]], y = df[[o]])))
+  d$output <- factor(d$output, levels = STEP_LABELS[outputs]); d$input <- factor(d$input, levels = input_labels[inputs])
+  rho <- d %>% dplyr::group_by(output, input) %>%
+    dplyr::summarise(rho = suppressWarnings(stats::cor(x, y, method = "spearman")), .groups = "drop")
+  p <- ggplot2::ggplot(d, ggplot2::aes(x = x, y = y, color = period)) +
+    ggplot2::geom_point(alpha = 0.35, size = 0.7) +
+    ggplot2::geom_text(data = rho, ggplot2::aes(label = ifelse(is.na(rho), "rho = NA", sprintf("rho = %.2f", rho))),
+                       x = -Inf, y = Inf, hjust = -0.1, vjust = 1.4, size = 3, inherit.aes = FALSE) +
+    ggplot2::facet_grid(output ~ input, scales = "free") +
+    ggplot2::scale_x_continuous(labels = scales::label_comma()) +
+    ggplot2::scale_y_continuous(labels = scales::label_comma()) +
+    ggplot2::labs(subtitle = "Country total per draw: output (rows) against each input draw (columns)",
+                  x = "input draw value (cases: country total)", y = NULL, color = NULL) +
+    ggplot2::theme_minimal(base_size = 9) +
+    ggplot2::theme(legend.position = if (dplyr::n_distinct(df$period) > 1) "bottom" else "none")
+  tab <- rho %>% dplyr::mutate(rho = round(rho, 2)) %>% tidyr::pivot_wider(names_from = input, values_from = rho)
+  list(plot = p, table = tab)
+}
+
+# Totals at every admin level should agree for every step (same case draws summed at each level)
+build_level_consistency <- function(...) {
+  d <- dplyr::bind_rows(...) %>% dplyr::filter(!is.na(admin_level))
+  if (nrow(d) == 0) return(tibble::tibble())
+  wide <- d %>% dplyr::select(step, period, admin_level, mean) %>%
+    tidyr::pivot_wider(names_from = admin_level, values_from = mean)
+  lev <- setdiff(names(wide), c("step", "period"))
+  wide$max_rel_diff <- apply(wide[lev], 1, function(v) {
+    v <- v[!is.na(v)]
+    if (length(v) < 2 || max(v) == 0) 0 else (max(v) - min(v)) / max(v)
+  })
+  wide$consistent <- wide$max_rel_diff <= 1e-6
+  wide %>% dplyr::mutate(dplyr::across(dplyr::all_of(lev), ~ round(.x, 1)), max_rel_diff = signif(max_rel_diff, 3))
+}
+
+# ---- Deaths maps -----------------------------------------------------------------------------
+# Mean facility, community and total deaths per admin unit, one figure per admin level. Each map has
+# its own scale starting at 0: a mean under 1 death is a real value here, so the "cases" censoring
+# rule (means under 1 shown as no data) is not used.
+DEATHS_MAP_STAGES <- c(facility_deaths = "1. Facility deaths", community_deaths = "2. Community deaths",
+                       total_deaths = "3. Total deaths")
+
+build_deaths_sf <- function(cty, admin_sf, deaths_all) {
+  admin_sf_cty <- prep_admin_sf(cty, admin_sf)
+  d <- purrr::imap_dfr(DEATHS_MAP_STAGES, ~ summarise_admin_draws(deaths_all, cty, .y, .x)) %>%
+    add_period_label()
+  admin_sf_cty %>% dplyr::inner_join(d, by = GEO_KEY)
+}
+
+build_deaths_maps <- function(deaths_sf, admin_levels, all_country_sf, lakes_sf) {
+  if (nrow(deaths_sf) == 0) return(list())
+  maps <- purrr::map(admin_levels, function(lvl) {
+    lvl_sf <- deaths_sf %>% dplyr::filter(admin_level == lvl)
+    if (nrow(lvl_sf) == 0) return(NULL)
+    if (dplyr::n_distinct(lvl_sf$location_period_id) < 2) return(NULL)  # one unit = one flat colour, no information
+    n_periods <- dplyr::n_distinct(lvl_sf$period)
+    plots <- purrr::map(DEATHS_MAP_STAGES, function(st) {
+      st_sf <- lvl_sf %>% dplyr::filter(stage == st)
+      mx <- suppressWarnings(max(st_sf$mean_cases, na.rm = TRUE))
+      if (!is.finite(mx) || mx <= 0) mx <- 1
+      p <- plot_admin_level_map(st_sf, all_country_sf, lakes_sf, fill_var = "mean_cases",
+                                title = short_label(st), shared_limits = c(0, mx))
+      if (!is.null(p) && n_periods > 1) p <- p + ggplot2::facet_wrap(~period)
+      p
+    }) %>% purrr::compact()
+    if (length(plots) == 0) return(NULL)
+    patchwork::wrap_plots(plots, ncol = length(plots)) +
+      patchwork::plot_annotation(title = stringr::str_glue("Mean deaths per admin unit — {lvl}"))
+  })
+  purrr::compact(stats::setNames(maps, admin_levels))
+}
+```
+
+```{r build, include=FALSE}
+# Everything below is built from the raw params using the functions defined
+# in the helpers chunk above.
+
+config_catalog <- load_all_configs(params$config_dir)
+config_tables  <- get_country_config_tables(config_catalog, params$country)
+
+check_results <- run_scaling_checks(
+  params$country, params$run_settings, params$mai_admin_case_draws, params$med_sCh,
+  params$age_severity_pieces, params$med_mild, params$med_severe, params$all_mild,
+  params$all_severe, params$all_sCh, params$all_cCh, params$prop_conf_draws, params$p_u5_draws,
+  params$care_seek_mild, params$care_seek_severe
+)
+
+steps <- scaling_steps(params$mai_admin_case_draws, params$med_sCh, params$med_mild, params$med_severe,
+                       params$all_mild, params$all_severe, params$all_sCh, params$all_cCh)
+
+step_summary <- build_step_summary(params$country, steps)
+age_severity_summary <- build_age_severity_summary(params$country, params$age_severity_pieces)
+
+net_effect_plots_data <- build_net_effect_by_admin_level(params$country, params$mai_admin_case_draws, params$all_cCh)
+
+density_plots <- build_density_plots(params$country, params$mai_admin_case_draws, params$all_cCh)
+
+scalar_table <- build_scalar_table(params$run_settings)
+
+global_factor_plots <- build_global_factor_density_plots(params$care_seek_mild, params$care_seek_severe)
+
+country_factor_plots <- build_country_factor_density_plots(
+  params$country, params$p_u5_draws, params$prop_conf_draws
+)
+
+admin_levels_present <- sort(unique(
+  dplyr::filter(params$mai_admin_case_draws, country == params$country)$admin_level
+))
+
+before_after_sf <- build_before_after_sf(
+  params$country, params$all_admin_sf, params$mai_admin_case_draws, params$all_cCh
+)
+before_after_maps <- build_before_after_maps(
+  before_after_sf, admin_levels_present, params$all_country_sf, params$lakes_sf
+)
+
+all_steps_sf <- build_all_steps_sf(params$country, params$all_admin_sf, steps)
+all_steps_maps <- build_all_steps_maps(
+  all_steps_sf, admin_levels_present, params$all_country_sf, params$lakes_sf
+)
+```
+
+```{r build-deaths, include=FALSE}
+deaths_check_results <- run_deaths_checks(
+  params$country, params$run_settings, params$med_sCh, params$facility_deaths,
+  params$deaths_all, params$cfr_draws, params$facility_prop_draws
+)
+
+deaths_funnel <- build_deaths_funnel(params$country, params$med_sCh, params$deaths_all)
+
+deaths_summary_country <- params$deaths_summary %>%
+  dplyr::filter(country == params$country) %>%
+  dplyr::mutate(dplyr::across(c(mean, median, q025, q975), ~ round(.x, 1)))
+
+deaths_scalar_table <- build_deaths_scalar_table(params$run_settings)
+
+cfr_cty <- dplyr::filter(params$cfr_draws, country == params$country)
+fac_cty <- dplyr::filter(params$facility_prop_draws, country == params$country)
+plot_cfr <- build_one_density_plot(cfr_cty, "cfr", paste(params$country, "— country CFR (p_j)"))
+plot_fac <- build_one_density_plot(fac_cty, "facility_prop", paste(params$country, "— proportion of deaths in a facility"))
+
+deaths_sf <- build_deaths_sf(params$country, params$all_admin_sf, params$deaths_all)
+deaths_maps <- build_deaths_maps(deaths_sf, admin_levels_present, params$all_country_sf, params$lakes_sf)
+```
+
+```{r build-links, include=FALSE}
+# Step-to-step relationships: chain tables (one row per admin unit and chain row), their country
+# totals at the coarsest level, and unit-level tables at the finest level
+pairwise_mode <- identical(params$run_settings$pairing$pairing_mode, "pairwise")
+total_level <- admin_levels_present[1]
+unit_level <- utils::tail(admin_levels_present, 1)
+cty_raw <- params$mai_admin_case_draws
+
+cases_chain <- build_chain_table(
+  params$country, pairwise_mode, params$all_cCh,
+  list(list(df = params$all_sCh, col = "all_sCh"), list(df = params$all_mild, col = "all_mild"),
+       list(df = params$all_severe, col = "all_severe"), list(df = params$med_mild, col = "med_mild"),
+       list(df = params$med_severe, col = "med_severe"), list(df = params$med_sCh, col = "med_sCh"),
+       list(df = cty_raw, col = "admin_cases")),
+  list(list(df = params$p_u5_draws, col = "p_u5", lineage = "p_u5_draw", name = "p_u5"),
+       list(df = params$care_seek_mild, col = "care_seeking", lineage = "care_mild_draw", name = "care_mild"),
+       list(df = params$care_seek_severe, col = "care_seeking", lineage = "care_severe_draw", name = "care_severe"),
+       list(df = params$prop_conf_draws, col = "prop_conf", lineage = "positivity_draw", name = "positivity")))
+deaths_chain <- build_chain_table(
+  params$country, pairwise_mode, params$deaths_all,
+  list(list(df = params$med_sCh, col = "med_sCh")),
+  list(list(df = params$cfr_draws, col = "cfr", lineage = "cfr_draw", name = "cfr"),
+       list(df = params$facility_prop_draws, col = "facility_prop", lineage = "facility_prop_draw", name = "facility_prop")))
+
+case_cols <- c("admin_cases", "med_sCh", "med_mild", "med_severe", "all_mild", "all_severe", "all_sCh", "all_cCh")
+death_cols <- c("med_sCh", "facility_deaths", "total_deaths", "community_deaths")
+case_inputs <- c("p_u5", "care_mild", "care_severe", "positivity")
+death_inputs <- c("cfr", "facility_prop")
+
+cases_totals <- chain_country_totals(cases_chain, total_level, case_cols, case_inputs)
+deaths_totals <- chain_country_totals(deaths_chain, total_level, death_cols, death_inputs)
+
+link_totals_cases <- build_link_data(cases_totals, CASE_LINKS)
+link_totals_deaths <- build_link_data(deaths_totals, DEATH_LINKS)
+link_units_cases <- build_link_data(dplyr::filter(cases_chain, admin_level == unit_level), CASE_LINKS, max_points = 3000)
+link_units_deaths <- build_link_data(dplyr::filter(deaths_chain, admin_level == unit_level), DEATH_LINKS, max_points = 3000)
+
+if (!is.null(cases_totals)) cases_totals$reported_total <- cases_totals$admin_cases
+sens_cases <- build_sensitivity(cases_totals, c("all_sCh", "all_cCh"), c("reported_total", case_inputs),
+  c(reported_total = "reported cases (total)", p_u5 = "p_u5", care_mild = "care-seeking, mild",
+    care_severe = "care-seeking, severe", positivity = "proportion confirmed"))
+if (!is.null(deaths_totals)) deaths_totals$med_sCh_total <- deaths_totals$med_sCh
+sens_deaths <- build_sensitivity(deaths_totals, c("facility_deaths", "total_deaths", "community_deaths"),
+  c("med_sCh_total", death_inputs),
+  c(med_sCh_total = "med attended sCh (total)", cfr = "CFR (p_j)", facility_prop = "facility proportion"))
+
+level_consistency <- build_level_consistency(step_summary, deaths_funnel)
+```
+
+# `r params$country`
+
+Generated `r params$generated_at`. Reporting scenario: **`r params$run_settings$reporting_scenario`**
+(proportion reported `r params$run_settings$reporting_ratio`). Draw matching:
+**`r params$run_settings$pairing$pairing_mode`**.
+
+All scaling steps in one report: cases (steps 01-04) and deaths (steps 05-06). Steps 05-06 start from
+`med_sCh` of step 01 (all medically attended suspected cases). All numbers are read from the outputs saved by `set_parameters.R` (step 7);
+nothing is recomputed here except the validation checks.
+
+## Config settings
+
+Every setting from every config file matched to this country, so the exact
+run that produced the figures below is fully reproducible from this page
+alone.
+
+```{r config-settings, results='asis'}
+if (length(config_tables) == 0) {
+  cat("_No config file could be matched to this country -- check that config_dir",
+      "contains a .yml/.yaml with a matching countries_name or countries code._\n")
+} else {
+  purrr::iwalk(config_tables, function(tbl, config_label) {
+    cat("\n### ", config_label, "\n\n")
+    print(knitr::kable(tbl, col.names = c("Setting", "Value")))
+    cat("\n")
+  })
+}
+```
+## Scaling pipeline funnel
+
+Mean total cases (summed over admin units within each admin level/period) at each step of the
+scaling process, with 95% interval across posterior draws. One panel per admin level x time
+period. The order is: proportion reported (01), age then severity split (02), care-seeking
+(03), proportion confirmed (04).
+
+```{r funnel, fig.width=11, fig.height=9}
+ggplot2::ggplot(step_summary, ggplot2::aes(x = factor(step, levels = unique(step)), y = mean)) +
+  ggplot2::geom_col(fill = "#4472C4") +
+  ggplot2::geom_errorbar(ggplot2::aes(ymin = q025, ymax = q975), width = 0.2, color = "grey30") +
+  ggplot2::geom_point(ggplot2::aes(y = median), shape = 23, size = 2.5, fill = "white", color = "grey20") +
+  ggplot2::scale_y_continuous(labels = scales::comma) +
+  ggplot2::facet_grid(admin_level ~ period, scales = "free_y") +
+  ggplot2::labs(title = paste("Case burden at each scaling step --", params$country),
+                subtitle = "Bars: mean total across draws. Diamonds: median. Whiskers: 95% draw interval.",
+                x = NULL, y = "Total cases") +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 30, hjust = 1))
+```
+
+### Case totals by step
+
+Mean, median and 95% interval of the total at each step. The mean is the headline figure (means
+add up across admin units and countries); a median well below the mean means a long right tail.
+
+```{r funnel-table}
+step_summary %>%
+  dplyr::filter(!is.na(admin_level)) %>%
+  dplyr::mutate(dplyr::across(c(mean, median, q025, q975), ~ round(.x, 0))) %>%
+  dplyr::select(step, admin_level, period, mean, median, q025, q975) %>%
+  knitr::kable(col.names = c("Step", "Admin level", "Period", "Mean", "Median", "2.5%", "97.5%"),
+               format.args = list(big.mark = ","))
+```
+
+## Age and severity breakdown (step 02)
+
+The four pieces medically-attended sCh is split into, by age (p_u5, Model 2) and then by
+mild vs. moderate-to-severe (same severity proportion for every country; by default 12.2% under 5, 18.3% for 5
+and over). Mean total per admin level and period, with 95% interval across draws. Under-5 and
+5-and-over pieces come from the same p_u5 draw. The mild pieces add up to `med_mild`, the
+moderate-to-severe pieces to `med_severe` (which step 03 uses).
+
+```{r age-severity, fig.width=11, fig.height=7}
+if (nrow(age_severity_summary) == 0) {
+  cat("_No age-severity pieces for this country._\n")
+} else {
+  ggplot2::ggplot(age_severity_summary, ggplot2::aes(x = piece, y = mean)) +
+    ggplot2::geom_col(fill = "#4472C4") +
+    ggplot2::geom_errorbar(ggplot2::aes(ymin = q025, ymax = q975), width = 0.2, color = "grey30") +
+    ggplot2::geom_point(ggplot2::aes(y = median), shape = 23, size = 2.5, fill = "white", color = "grey20") +
+    ggplot2::scale_y_continuous(labels = scales::comma) +
+    ggplot2::facet_grid(admin_level ~ period, scales = "free_y") +
+    ggplot2::labs(title = paste("Age-severity pieces --", params$country),
+                  subtitle = "Bars: mean total across draws. Diamonds: median. Whiskers: 95% draw interval.",
+                  x = NULL, y = "Total cases") +
+    ggplot2::theme_minimal() +
+    ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 30, hjust = 1))
+}
+```
+
+## Net effect: final vs. raw, by admin level
+
+One scatterplot per admin level this country has, faceted into one panel
+per time-period config when this country has more than one. Each point is
+one (admin unit, draw) combination (pairwise: one final draw against the raw draw it came from) -- i.e. NOT summed to a country-level
+total per draw -- so this shows the net effect of the full chain at the
+resolution the model actually operates at. Descriptive only -- points on
+either side of the dashed y = x line are expected, since the chain mixes
+inflating (÷) and deflating (×) steps that net out in either direction.
+
+```{r scatter, results='asis', fig.height=6}
+if (length(net_effect_plots_data) == 0) {
+  cat("_No net-effect scatterplots could be built (no overlapping admin_level",
+      "between the before and after draws)._\n")
+} else {
+  purrr::iwalk(net_effect_plots_data, function(df, lvl) {
+    cat("\n### ", lvl, "\n\n")
+    n_periods <- dplyr::n_distinct(df$period)
+    p <- ggplot2::ggplot(df, ggplot2::aes(x = admin_cases, y = all_cCh)) +
+      ggplot2::geom_point(alpha = 0.3, size = 0.8, color = "#4472C4") +
+      ggplot2::geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "#C0504D") +
+      # Linear, not log -- at admin-unit resolution (esp. ADM2), a lot of
+      # admin_cases/all_cCh draws are exactly 0, and scale_x_log10()/
+      # scale_y_log10() can't plot 0 (log(0) = -Inf): they'd silently drop
+      # those rows (with just a "removed non-finite values" warning), which
+      # at this resolution could be a large share of the points.
+      ggplot2::scale_x_continuous(labels = scales::comma) +
+      ggplot2::scale_y_continuous(labels = scales::comma) +
+      ggplot2::labs(title = stringr::str_glue("Net effect of the full chain — {params$country} — {lvl}"),
+                    subtitle = "One point per (admin unit, draw)",
+                    x = "admin_cases (raw)", y = "all_cCh (final)") +
+      ggplot2::theme_minimal()
+    if (n_periods > 1) p <- p + ggplot2::facet_wrap(~period)
+    print(p)
+    cat("\n")
+  })
+}
+```
+
+## Relationships between steps
+
+Every intermediate output is saved, so each step can be plotted against the previous one. In each panel
+the dashed red line is y = the mean ratio of this step to the previous one, i.e. the average factor applied
+(shown only for steps that apply a factor, not for the additions and subtractions).
+The spread around the line is the uncertainty of that step's input (by index, draws are matched by id; the
+inputs are independent, so the spread is the input's own uncertainty, not a relationship between draws).
+
+### Country totals, one point per draw (`r total_level`)
+
+```{r link-totals-cases, fig.width=10, fig.height=12}
+p <- plot_step_links(link_totals_cases, paste("Cases: each step against the previous --", params$country),
+                     paste0("Country total per draw, ", total_level))
+if (is.null(p)) cat("_Could not build the chain table for the cases steps (see the console messages)._\n") else print(p)
+```
+
+```{r link-totals-deaths, fig.width=10, fig.height=6}
+p <- plot_step_links(link_totals_deaths, paste("Deaths: each step against the previous --", params$country),
+                     paste0("Country total per draw, ", total_level))
+if (is.null(p)) cat("_Could not build the chain table for the deaths steps._\n") else print(p)
+```
+
+### Admin units, one point per (unit, draw) (`r unit_level`)
+
+At most 3,000 points per panel, pseudo-log axes so units with zero cases are kept.
+
+```{r link-units-cases, fig.width=10, fig.height=12}
+p <- plot_step_links(link_units_cases, paste("Cases by admin unit --", params$country),
+                     paste0("One point per (", unit_level, " unit, draw)"), pseudo_log = TRUE)
+if (!is.null(p)) print(p)
+```
+
+```{r link-units-deaths, fig.width=10, fig.height=6}
+p <- plot_step_links(link_units_deaths, paste("Deaths by admin unit --", params$country),
+                     paste0("One point per (", unit_level, " unit, draw)"), pseudo_log = TRUE)
+if (!is.null(p)) print(p)
+```
+
+## All steps against each other
+
+Every step against every later step, country totals per draw (`r total_level`). rho is the Spearman
+correlation across draws. Steps linked by a constant factor are perfectly correlated; steps downstream of a
+random input lose correlation with the steps before it.
+
+```{r pairs-cases, fig.width=13, fig.height=13}
+p <- plot_pairs_matrix(cases_totals, case_cols, paste("Cases, all steps --", params$country))
+if (!is.null(p)) print(p)
+```
+
+```{r pairs-deaths, fig.width=9, fig.height=8}
+p <- plot_pairs_matrix(deaths_totals, death_cols, paste("Deaths, all steps --", params$country))
+if (!is.null(p)) print(p)
+```
+
+## Which inputs drive the result
+
+Final outputs against each input draw (country totals per draw). A high |rho| means that input drives
+most of the uncertainty of the output; rho near 0 means it hardly matters. The reported cases column is
+the uncertainty carried over from the mapping model.
+
+```{r sensitivity-cases, fig.width=12, fig.height=5, results='asis'}
+if (!is.null(sens_cases)) { print(sens_cases$plot); cat("\n"); print(knitr::kable(sens_cases$table, caption = "Spearman rho, cases")); cat("\n") }
+```
+
+```{r sensitivity-deaths, fig.width=10, fig.height=6, results='asis'}
+if (!is.null(sens_deaths)) { print(sens_deaths$plot); cat("\n"); print(knitr::kable(sens_deaths$table, caption = "Spearman rho, deaths")); cat("\n") }
+```
+
+## Totals by admin level
+
+Mean total at each step for every admin level. These should be identical across levels, because the same
+case draws are summed at each level. A difference means some units are missing at a level or are
+dropped in a join, and the totals then are not comparable across levels.
+
+```{r level-consistency, results='asis'}
+if (nrow(level_consistency) == 0) cat("_No admin-level totals._\n") else {
+  if (!all(level_consistency$consistent)) cat("**Totals differ between admin levels for at least one step (see `consistent` = FALSE).**\n\n")
+  print(knitr::kable(level_consistency)); cat("\n")
+}
+```
+
+## Density comparison, by admin level and time period
+
+Raw (unlogged) `admin_cases` vs. `all_cCh` values across all admin units and
+draws, shown separately for every admin level and time-period config this
+country has -- not pooled, so each plot reflects the real spread at that
+specific level and period rather than an average across them.
+
+```{r density, results='asis', fig.height=6}
+if (length(density_plots) == 0) {
+  cat("_No density plots could be built (no overlapping admin_level / period",
+      "combinations between the before and after draws)._\n")
+} else {
+  purrr::iwalk(density_plots, function(p, key) {
+    cat("\n### ", key, "\n\n")
+    print(p)
+    cat("\n")
+  })
+}
+```
+
+## Maps: before vs. after scaling, by admin level
+
+`admin_cases` (raw input) vs. `all_cCh` (final output), at every
+admin level this country has. Each stage has its own color scale. Faceted
+by time period when this country has more than one period config. Admin
+units with a mean under 1 case render as the package's own "no data" gray
+(same censoring rule used everywhere else in this pipeline's maps), not
+necessarily an actual gap in the data.
+
+```{r before-after-maps, results='asis', fig.width=12, fig.height=7}
+if (length(before_after_maps) == 0) {
+  cat("_No before/after maps could be built (no geometry matched this country's admin units)._\n")
+} else {
+  purrr::iwalk(before_after_maps, function(p, lvl) {
+    cat("\n### ", lvl, "\n\n")
+    print(p)
+    cat("\n")
+  })
+}
+```
+
+## Maps: all scaling steps, by admin level and time period
+
+All 8 steps of the case scaling process side by side, one row of maps per time period; the 8 steps
+here share one color scale per admin level (ranged over every scaling step and
+period at that level).
+
+```{r all-steps-maps, results='asis', fig.width=36, fig.height=16}
+if (length(all_steps_maps) == 0) {
+  cat("_No all-steps maps could be built (no geometry matched this country's admin units)._\n")
+} else {
+  purrr::iwalk(all_steps_maps, function(p, lvl) {
+    cat("\n### ", lvl, "\n\n")
+    print(p)
+    cat("\n")
+  })
+}
+```
+
+## Scale factors used
+
+Every factor applied anywhere in the chain above, shown on its own terms: a plain number for a
+value taken straight from the config, a density plot for anything that is actually a posterior (a
+spread of draws, not one value).
+
+### Run settings and scalars
+
+The reporting scenario and the two severity proportions are single numbers taken directly from the
+matched config(s) above -- not draws, so they are reported as-is rather than as a density. They add no
+draw id column. The positivity covariate is one fixed summary of p_u5, so it adds none either.
+
+```{r scalar-table}
+knitr::kable(scalar_table, col.names = c("Setting", "Value"))
+```
+
+### Global draw-level factors
+
+The two care-seeking proportions (mild, moderate-to-severe) are posteriors from Wiens et al. (2025),
+shared across every country, so one set of plots covers the whole report.
+
+```{r global-factor-density, results='asis', fig.height=4}
+if (length(global_factor_plots) == 0) {
+  cat("_No global factor density plots could be built._\n")
+} else {
+  purrr::iwalk(global_factor_plots, function(p, key) {
+    cat("\n#### ", key, "\n\n")
+    print(p)
+    cat("\n")
+  })
+}
+```
+
+### Country-specific draw-level factors
+
+The posterior proportion of cases under 5 (`p_u5_draws`, from the age-distribution model) and the
+country proportion confirmed (`prop_conf_draws`, from the test-positivity model) for this country.
+If the country has no age data or no testing data these are the fallback draws (see the run
+settings table).
+
+```{r country-factor-density, results='asis', fig.height=4}
+if (length(country_factor_plots) == 0) {
+  cat("_No country-specific factor density plots could be built for this country._\n")
+} else {
+  purrr::iwalk(country_factor_plots, function(p, key) {
+    cat("\n#### ", key, "\n\n")
+    print(p)
+    cat("\n")
+  })
+}
+```
+
+## Deaths funnel (steps 05-06)
+
+Total cases or deaths (summed over admin units within each admin level/period) at each step, with
+95% interval across posterior draws. Steps 05-06 start from all medically attended suspected cases
+saved in step 01 (`med_sCh`, mild and moderate-to-severe), apply the facility CFR (step 05) and divide by the proportion of
+deaths that occur in a facility (step 06). Community deaths are total minus facility deaths.
+
+```{r deaths-funnel, fig.width=11, fig.height=8}
+ggplot2::ggplot(deaths_funnel, ggplot2::aes(x = factor(step, levels = unique(step)), y = mean)) +
+  ggplot2::geom_col(fill = "#4472C4") +
+  ggplot2::geom_errorbar(ggplot2::aes(ymin = q025, ymax = q975), width = 0.2, color = "grey30") +
+  ggplot2::geom_point(ggplot2::aes(y = median), shape = 23, size = 2.5, fill = "white", color = "grey20") +
+  ggplot2::scale_y_continuous(labels = scales::comma) +
+  ggplot2::facet_grid(admin_level ~ period, scales = "free_y") +
+  ggplot2::labs(title = paste("Deaths at each step --", params$country),
+                subtitle = "Bars: mean total across draws. Diamonds: median. Whiskers: 95% draw interval.",
+                x = NULL, y = "Total") +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 30, hjust = 1))
+```
+
+## Deaths summary by admin level and period
+
+Mean, median and 95% interval of facility, community and total deaths. The mean is the headline
+figure (means add up across admin units and countries); the median shows how skewed the draws are.
+
+```{r deaths-summary-table}
+knitr::kable(deaths_summary_country, col.names = c("Country", "Admin level", "Period start", "Period end",
+                                            "Quantity", "Mean", "Median", "2.5%", "97.5%"))
+```
+
+## Deaths maps
+
+Mean facility, community and total deaths per admin unit, at every admin level this country has. Each map has
+its own scale starting at 0, so units with a mean under 1 death are shown as real values (white = 0).
+
+```{r deaths-maps, results='asis', fig.width=12, fig.height=5}
+if (length(deaths_maps) == 0) {
+  cat("_No deaths maps could be built (no geometry matched this country's admin units)._\n")
+} else {
+  purrr::iwalk(deaths_maps, function(p, lvl) {
+    cat("\n### ", lvl, "\n\n")
+    print(p)
+    cat("\n")
+  })
+}
+```
+
+## CFR and facility-proportion posteriors (steps 05-06 inputs)
+
+The country CFR (`p_j`, the underlying country CFR from Model E) and the country proportion of deaths in a
+facility (`mu_bar`, model 5) used for this country. If the country has no WHO CFR data or no facility records
+these are the fallback draws (see the settings table below). **Assumption in step 05:** the CFR comes only from
+surveillance-reporting facilities but is applied to all medically attended sCh (mild and moderate-to-severe); this assumes CFRs
+are the same in reporting and non-reporting facilities, or that the WHO data cover a substantial proportion of all
+facilities.
+
+```{r deaths-factor-density, fig.height=4}
+if (!is.null(plot_cfr)) print(plot_cfr)
+if (!is.null(plot_fac)) print(plot_fac)
+```
+
+### Deaths settings
+
+```{r deaths-scalar-table}
+knitr::kable(deaths_scalar_table, col.names = c("Setting", "Value"))
+```
+
+## Cases validation checks (steps 01-04)
+
+Per-step checks confirming each step reproduces from its inputs: the observed before/after ratio matches
+the factor that step was supposed to apply, the four age-severity pieces add up, and the sum identities hold.
+Restricted to this country's rows. Pairwise runs are matched through the lineage columns.
+
+```{r checks}
+knitr::kable(check_results, col.names = c("Check", "Pass"))
+```
+
+## Deaths validation checks
+
+Per-step checks for steps 05-06, restricted to this country.
+
+```{r deaths-checks}
+knitr::kable(deaths_check_results, col.names = c("Check", "Pass"))
+```
