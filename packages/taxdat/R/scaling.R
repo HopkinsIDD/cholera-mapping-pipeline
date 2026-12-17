@@ -12,9 +12,9 @@
 #   02  split by age (p_u5, Model 2), then mild / severe  -> four pieces, med_mild, med_severe
 #   03  divide by care-seeking (Wiens et al. 2025), sum   -> all_mild, all_severe, all_sCh
 #   04  multiply by country test positivity               -> all_cCh
-#   05  multiply med_severe by the facility CFR           -> facility_deaths
+#   05  multiply med_sCh by the facility CFR              -> facility_deaths
 #   06  divide by the facility proportion                 -> total_deaths, community_deaths
-# Steps 05-06 (deaths functions further down in this file) continue from med_severe in the same run.
+# Steps 05-06 (deaths functions further down in this file) continue from med_sCh in the same run.
 #
 # Draw matching (see "Draw matching" below) is a config option, the same for
 # every step: by draw index (join on .draw) or pairwise (pair table with a
@@ -878,8 +878,8 @@ postprocess_country_test_positivity_fallback <- function(scaling_input_dir, miss
 }
 
 # Deaths functions (steps 05-06 of the single scaling chain) -----------------------
-# Cases to total deaths, continuing from the med_severe draws of step 02 in the same run:
-#   05  facility_deaths  = med_severe x CFR_c            (CFR: Model E, p_j)
+# Cases to total deaths, continuing from the med_sCh draws of step 01 in the same run:
+#   05  facility_deaths  = med_sCh x CFR_c               (CFR: Model E, p_j)
 #   06  total_deaths     = facility_deaths / mu_bar_c    (facility proportion: model 5)
 #       community_deaths = total_deaths - facility_deaths
 # Draw matching (combine_draws(), make_pair_table()) is shared with steps 01-04 and

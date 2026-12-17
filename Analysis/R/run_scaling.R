@@ -7,11 +7,11 @@
 #   03  all_mild, all_severe = med_mild / care_mild, med_severe / care_severe (Wiens 2025);
 #       all_sCh = all_mild + all_severe, summed within the same upstream draw
 #   04  all_cCh   = all_sCh x country test positivity
-#   05  facility_deaths  = med_severe x CFR_c               (CFR: Model E, p_j)
+#   05  facility_deaths  = med_sCh x CFR_c                  (CFR: Model E, p_j)
 #   06  total_deaths     = facility_deaths / facility proportion_c   (model 5)
 #       community_deaths = total_deaths - facility_deaths
 #
-# Steps 05-06 start from med_severe (step 02). Every input, intermediate and final output is
+# Steps 05-06 start from med_sCh (step 01), all medically attended sCh. Every input, intermediate and final output is
 # saved, with a manifest, as <config file name>_<object>_<scenario>.rds in scaling_output_dir.
 # Needs in scope: config, config_file (path of the yml), file_names (get_filenames()), and
 # cholera_directory. The Bayesian model fits must already exist (fit_all_scaling_models.R).
@@ -52,7 +52,7 @@ if (!"country" %in% names(mai_admin_case_draws)) {
 reporting_ratio <- get_config_reporting_ratio(config_file)       # proportion reported, one scalar
 reporting_scenario <- attr(reporting_ratio, "scenario")
 reporting_ratio <- as.numeric(reporting_ratio)
-severity_scalars <- get_config_severity_scalars(config_file)     # 0.12 (under 5), 0.18 (5 and over)
+severity_scalars <- get_config_severity_scalars(config_file)     # default 0.122 (under 5), 0.183 (5 and over)
 pairing <- get_config_pairing_settings(config_file)
 positivity_settings <- get_config_positivity_settings(config_file, scaling_models_config)  # test type, covariate summary: models config
 death_cfg <- get_config_deaths_settings(config_file, scaling_models_config)               # model ids: models config; fallbacks: country configs
@@ -185,15 +185,17 @@ facility_prop_draws <- dplyr::bind_rows(
   ) %>%
   align_input(6)
 
-# Step 05: facility deaths = med_severe x CFR. med_severe (step 02) is used, not all_cCh and
-# not the step 03 severe output: step 03 also includes community cases, so a facility CFR
-# applied there would count community cases and step 06 would then scale up again.
+# Step 05: facility deaths = med_sCh x CFR. med_sCh (step 01) is all medically attended
+# suspected cases, mild and moderate-to-severe, which matches the CFR (deaths among all
+# facility-based suspected cases). Not all_sCh or all_cCh: from step 03 on the cases include
+# community cases, so a facility CFR applied there would count them and step 06 would then
+# scale up again. Deaths therefore do not depend on the age/severity split or care-seeking.
 # Key assumption: the CFR comes only from surveillance-reporting facilities but is applied to
-# all medically-attended moderate-to-severe sCh (CFRs equal in reporting and non-reporting
-# facilities, or the WHO data cover a substantial proportion of all facilities).
-pair_table_step05 <- make_step_pair_table(med_severe, list(cfr_draw = cfr_draws), pairing)
+# all medically attended sCh (CFRs equal in reporting and non-reporting facilities, or the
+# WHO data cover a substantial proportion of all facilities).
+pair_table_step05 <- make_step_pair_table(med_sCh, list(cfr_draw = cfr_draws), pairing)
 
-facility_deaths <- combine_draws(med_severe, "med_severe", cfr_draws, "cfr", "facility_deaths", op = `*`,
+facility_deaths <- combine_draws(med_sCh, "med_sCh", cfr_draws, "cfr", "facility_deaths", op = `*`,
                                  pairing = pairing$pairing_mode, pair_table = pair_table_step05,
                                  in_col = "cfr_draw", max_rows = pairing$max_rows)
 
@@ -243,7 +245,7 @@ save_out(med_sCh, "med_sCh", "01", "Medically attended sCh = cases / proportion 
 save_out(p_u5_draws, "p_u5_draws", "02", "Input: country proportion of cases under 5, per draw (Model 2; fallback = epidemic class)")
 save_out(age_severity_pieces, "age_severity_pieces", "02", "med_sCh split into the four age x severity pieces")
 save_out(med_mild, "med_mild", "02", "Medically attended mild sCh (under 5 + 5 and over)")
-save_out(med_severe, "med_severe", "02", "Medically attended moderate-to-severe sCh (under 5 + 5 and over); input of step 05")
+save_out(med_severe, "med_severe", "02", "Medically attended moderate-to-severe sCh (under 5 + 5 and over)")
 save_out(care_seek_mild, "care_seek_mild", "03", "Input: care-seeking posterior, mild (Wiens et al. 2025), aligned to the run")
 save_out(care_seek_severe, "care_seek_severe", "03", "Input: care-seeking posterior, moderate-to-severe (Wiens et al. 2025), aligned to the run")
 save_out(all_mild, "all_mild", "03", "All mild sCh = med_mild / care-seeking (mild)")
@@ -252,14 +254,14 @@ save_out(all_sCh, "all_sCh", "03", "All sCh = all_mild + all_severe, same upstre
 save_out(prop_conf_draws, "prop_conf_draws", "04", "Input: country proportion confirmed (test positivity), per draw")
 save_out(all_cCh, "all_cCh", "04", "All confirmed cholera = all_sCh x proportion confirmed")
 save_out(cfr_draws, "cfr_draws", "05", "Input: country facility CFR p_j (Model E), per draw")
-save_out(facility_deaths, "facility_deaths", "05", "Facility deaths = med_severe x CFR")
+save_out(facility_deaths, "facility_deaths", "05", "Facility deaths = med_sCh x CFR")
 save_out(facility_prop_draws, "facility_prop_draws", "06", "Input: country proportion of deaths in a facility (model 5), per draw")
 save_out(total_deaths, "total_deaths", "06", "Total deaths = facility deaths / facility proportion")
 save_out(community_deaths, "community_deaths", "06", "Community deaths = total deaths - facility deaths")
 save_out(deaths_all, "deaths_all", "06", "Facility, community and total deaths per row, with lineage columns")
-save_out(deaths_summary, "deaths_summary", "06", "Deaths summary by country (median and 95% interval)")
-save_out(deaths_summary, "deaths_summary", "06", "Deaths summary by country (csv copy)", file_type = "csv")
-save_out(deaths_summary_by_unit, "deaths_summary_by_unit", "06", "Deaths summary by admin unit (csv)", file_type = "csv")
+save_out(deaths_summary, "deaths_summary", "06", "Deaths summary by country, admin level and period (mean and 95% interval)")
+save_out(deaths_summary, "deaths_summary", "06", "Deaths summary by country, admin level and period (csv copy)", file_type = "csv")
+save_out(deaths_summary_by_unit, "deaths_summary_by_unit", "06", "Deaths summary by admin unit and period, mean and 95% interval (csv)", file_type = "csv")
 save_out(run_settings, "scaling_run_settings", "all", "Settings of this run (scenario, severity, pairing, model settings, countries on a fallback)")
 if (pairwise) {
   save_out(pair_table_step02, "pair_table_step02", "02", "Pairwise: combined draw id and input draw ids, step 02")
