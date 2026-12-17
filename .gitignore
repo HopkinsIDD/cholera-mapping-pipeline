@@ -34,3 +34,8 @@ local/*
 Analysis/R/database_api_key.R
 logs/
 stage_yggdrasil/
+
+# Scaling: local inputs (team-only data) and outputs
+Analysis/scaling_inputs/
+Analysis/output/scaling/
+Analysis/output/scaling_reports/

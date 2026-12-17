@@ -49,7 +49,10 @@ need <- c("Matrix", "DBI", "RPostgres", "blob", "units", "s2", "sf", "terra", "n
           "spdep", "lwgeom", "posterior", "foreach", "doParallel", "iterators",
           "itertools", "mgcv", "rlang", "cmdstanr",
           # diagnostic figures
-          "ggplot2", "scales")
+          "ggplot2", "scales",
+          # scaling (step 7), its model fits and reports
+          "readr", "readxl", "rstan", "rmarkdown", "knitr", "rmapshaper",
+          "nngeo", "patchwork", "countrycode")
 missing <- need[!vapply(need, requireNamespace, logical(1), quietly = TRUE)]
 cat("Missing, to install:", if (length(missing)) missing else "none", "\n")
 if (length(missing)) inst(missing)
